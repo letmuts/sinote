@@ -2,7 +2,8 @@
  * 设置弹窗组件。
  * 修改设置项时直接回调父组件更新配置，配置会自动持久化到本地。
  */
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import type { AppConfig, EditorMode, Theme } from "../types";
 import { CloseIcon } from "./Icons";
 
@@ -15,6 +16,23 @@ interface SettingsModalProps {
   onChange: (patch: Partial<AppConfig>) => void;
   onClose: () => void;
   onChooseWorkspace: () => void;
+}
+
+/** 读取 Tauri 应用版本号，失败时回退到当前发布版本。 */
+function useAppVersion(): string {
+  const [version, setVersion] = useState("0.1.3");
+  useEffect(() => {
+    let cancelled = false;
+    getVersion()
+      .then((value) => {
+        if (!cancelled && value) setVersion(value);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return version;
 }
 
 /** 主题选项定义。 */
@@ -39,6 +57,7 @@ export function SettingsModal({
   onClose,
   onChooseWorkspace,
 }: SettingsModalProps) {
+  const appVersion = useAppVersion();
   // 按 Esc 关闭设置面板。
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -158,7 +177,7 @@ export function SettingsModal({
         </div>
 
         <div className="settings-footer">
-          <span className="settings-version">Sinote 0.1.0</span>
+          <span className="settings-version">Sinote {appVersion}</span>
           <button type="button" className="btn btn-primary" onClick={onClose}>
             完成
           </button>

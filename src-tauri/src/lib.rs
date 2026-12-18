@@ -106,8 +106,8 @@ pub struct SearchHit {
     pub kind: String,
 }
 
-/// 返回配置文件路径：与主程序可执行文件位于同一目录（便携式配置）。
-fn settings_path() -> Result<PathBuf, String> {
+/// 主配置路径：与主程序可执行文件位于同一目录（便携式配置优先）。
+fn primary_settings_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
     let dir = exe
         .parent()
@@ -115,40 +115,69 @@ fn settings_path() -> Result<PathBuf, String> {
     Ok(dir.join("settings.json"))
 }
 
-/// 旧版本配置路径（应用配置目录），仅用于首次升级时兼容读取。
-fn legacy_settings_path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    app.path()
+/// 后备配置路径：当前用户的系统应用配置目录。
+/// 当主程序安装在只读目录（如 Program Files）时，改用该目录保存配置。
+fn fallback_settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
         .app_config_dir()
-        .ok()
-        .map(|dir| dir.join("settings.json"))
+        .map_err(|e| format!("无法获取用户配置目录：{e}"))?;
+    Ok(dir.join("settings.json"))
 }
 
-/// 读取应用配置；优先读取主程序同目录的 settings.json，
-/// 不存在时兼容读取旧版本的应用配置目录。文件损坏或不存在时回退到默认配置。
+/// 读取单个配置文件及其修改时间；文件不存在、无法读取或格式损坏时返回 None。
+fn read_config_file(path: &Path) -> Option<(AppConfig, std::time::SystemTime)> {
+    let modified = fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let raw = fs::read_to_string(path).ok()?;
+    let config = serde_json::from_str::<AppConfig>(&raw).ok()?;
+    Some((config, modified))
+}
+
+/// 读取应用配置：
+/// 同时检查主程序同目录与用户配置目录两个候选文件，优先采用修改时间较新的有效配置。
+/// 这样便携模式优先使用同目录配置，安装到只读目录时则使用用户目录中的后备配置。
 #[tauri::command]
 fn load_config(app: tauri::AppHandle) -> AppConfig {
-    let Ok(path) = settings_path() else {
-        return AppConfig::default();
-    };
-    let raw = if path.exists() {
-        fs::read_to_string(&path).ok()
-    } else {
-        legacy_settings_path(&app).and_then(|legacy| fs::read_to_string(legacy).ok())
-    };
-    match raw {
-        Some(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
-        None => AppConfig::default(),
+    let primary = primary_settings_path()
+        .ok()
+        .and_then(|path| read_config_file(&path));
+    let fallback = fallback_settings_path(&app)
+        .ok()
+        .and_then(|path| read_config_file(&path));
+    match (primary, fallback) {
+        (Some((primary_config, primary_time)), Some((fallback_config, fallback_time))) => {
+            if fallback_time > primary_time {
+                fallback_config
+            } else {
+                primary_config
+            }
+        }
+        (Some((config, _)), None) | (None, Some((config, _))) => config,
+        (None, None) => AppConfig::default(),
     }
 }
 
-/// 将应用配置（含工作区信息、界面设置与各文件浏览进度）
-/// 以格式化 JSON 写入主程序同目录的 settings.json。
+/// 将应用配置（含工作区信息、界面设置与各文件浏览进度）写入磁盘。
+/// 优先写入主程序同目录；若该目录不可写（权限不足），自动回退到当前用户配置目录。
 #[tauri::command]
-fn save_config(config: AppConfig) -> Result<(), String> {
-    let path = settings_path()?;
+fn save_config(app: tauri::AppHandle, config: AppConfig) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("无法序列化配置：{e}"))?;
-    fs::write(&path, raw).map_err(|e| format!("无法保存配置：{e}"))
+
+    if let Ok(primary) = primary_settings_path() {
+        if fs::write(&primary, &raw).is_ok() {
+            return Ok(());
+        }
+    }
+
+    let fallback = fallback_settings_path(&app)?;
+    if let Some(parent) = fallback.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建用户配置目录：{e}"))?;
+    }
+    fs::write(&fallback, raw).map_err(|e| format!("无法保存配置：{e}"))
 }
 
 /// 校验工作区存在且为文件夹，并返回规范化后的绝对路径。
