@@ -144,6 +144,12 @@ export default function App() {
   const savedContentRef = useRef("");
   const expandedRef = useRef<Set<string>>(new Set());
   const outlineRef = useRef<OutlineItem[]>([]);
+  /** 当前文档光标/浏览位置（1 起始行号）。 */
+  const currentLineRef = useRef(1);
+  /** 打开或跳转文件期间暂时屏蔽浏览进度写入，避免默认第 1 行覆盖已保存的进度。 */
+  const suppressProgressRef = useRef(false);
+  /** 打开文件后延迟恢复阅读位置的定时器。 */
+  const pendingJumpTimerRef = useRef<number | null>(null);
   /** 搜索请求序号，用于丢弃过期请求的结果。 */
   const searchReqRef = useRef(0);
   /** 打开文件请求序号，避免快速切换文件时旧结果覆盖新文件。 */
@@ -167,16 +173,44 @@ export default function App() {
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  /**
+   * 记录某个文件的浏览进度（1 起始行号），写入配置状态并触发防抖持久化。
+   * 值未变化时返回原状态，避免无意义的重新渲染。
+   */
+  const saveProgress = useCallback((filePath: string, line: number) => {
+    const value = Math.max(1, Math.floor(line));
+    setConfig((prev) => {
+      if (prev.readingProgress[filePath] === value) return prev;
+      return {
+        ...prev,
+        readingProgress: { ...prev.readingProgress, [filePath]: value },
+      };
+    });
+  }, []);
+
   // 配置变化后防抖 300ms 写入后端 settings.json，避免拖动栏宽时频繁写盘。
   useEffect(() => {
     if (!configLoaded) return;
     const timer = window.setTimeout(() => {
       invoke("save_config", { config }).catch((err) => {
+        const message = formatError(err);
         console.error("保存配置失败", err);
+        showToast(`保存配置失败：${message}`);
       });
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [config, configLoaded]);
+  }, [config, configLoaded, showToast]);
+
+  // 组件卸载时清理延迟跳转定时器。
+  useEffect(
+    () => () => {
+      if (pendingJumpTimerRef.current !== null) {
+        window.clearTimeout(pendingJumpTimerRef.current);
+        pendingJumpTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   // 根据主题设置解析实际明暗主题，并写入 html[data-theme] 驱动 CSS 变量。
   useEffect(() => {
@@ -300,13 +334,44 @@ export default function App() {
   }, [content, savedContent, currentPath, config.autoSave, saveCurrent]);
 
   /**
+   * 在预览模式下按源文档行号近似定位：
+   * 优先滚动到该行之前最近的一个标题，没有标题时按行号比例估算滚动位置。
+   */
+  const scrollPreviewToLine = useCallback((line: number) => {
+    const container = previewRef.current;
+    if (!container) return;
+    const sourceLine = Math.max(0, line - 1);
+    const items = outlineRef.current;
+    let target: OutlineItem | null = null;
+    for (const item of items) {
+      if (item.line <= sourceLine) target = item;
+      else break;
+    }
+    if (target) {
+      const el = container.querySelector<HTMLElement>(`#${target.id}`);
+      if (el) {
+        el.scrollIntoView({ block: "start" });
+        setActiveHeadingId(target.id);
+        return;
+      }
+    }
+    const totalLines = Math.max(1, contentRef.current.split("\n").length);
+    const ratio = Math.min(1, sourceLine / Math.max(1, totalLines - 1));
+    container.scrollTop = ratio * Math.max(0, container.scrollHeight - container.clientHeight);
+  }, []);
+
+  /**
    * 打开指定笔记文件；如果当前文档有未保存修改会先尝试保存。
-   * `line` 不为空时（例如来自搜索结果），打开后跳转到对应行。
+   * 跳转优先级：显式传入的 `line`（如搜索结果）> 该文件已保存的浏览进度 > 第 1 行。
    */
   const openFile = useCallback(
     async (path: string, line: number | null = null) => {
       const ws = workspaceRef.current;
       if (!ws) return;
+      // 切换文件前记录旧文档的浏览进度，确保不丢失。
+      if (currentPathRef.current) {
+        saveProgress(currentPathRef.current, currentLineRef.current);
+      }
       // 切换文件前确保旧文档的修改不会丢失。
       if (currentPathRef.current && contentRef.current !== savedContentRef.current) {
         const ok = await saveCurrent();
@@ -318,6 +383,17 @@ export default function App() {
         const text = await invoke<string>("read_file", { workspace: ws, path });
         // 忽略过期请求，防止快速切换时后返回的旧文件覆盖当前文档。
         if (seq !== openSeqRef.current) return;
+        const savedLine = configRef.current.readingProgress[path];
+        const targetLine =
+          line && line > 0 ? line : savedLine && savedLine > 0 ? savedLine : 1;
+
+        if (pendingJumpTimerRef.current !== null) {
+          window.clearTimeout(pendingJumpTimerRef.current);
+          pendingJumpTimerRef.current = null;
+        }
+        // 内容同步到编辑器时会先触发光标回到第 1 行，这里暂时屏蔽进度写入。
+        suppressProgressRef.current = true;
+        currentLineRef.current = targetLine;
         currentPathRef.current = path;
         contentRef.current = text;
         savedContentRef.current = text;
@@ -328,20 +404,29 @@ export default function App() {
         setActiveHeadingId(null);
         updateConfig({ lastFile: path });
         expandAncestors(path, ws);
-        if (line && line > 0) {
-          // 等待编辑器完成内容同步后再定位到目标行。
-          window.setTimeout(() => {
-            editorRef.current?.jumpToLine(line);
-          }, 80);
-        }
+
+        // 等待编辑器完成内容同步/挂载后再恢复上次浏览位置。
+        pendingJumpTimerRef.current = window.setTimeout(() => {
+          pendingJumpTimerRef.current = null;
+          if (seq !== openSeqRef.current) return;
+          if (configRef.current.editorMode === "preview") {
+            if (targetLine > 1) scrollPreviewToLine(targetLine);
+          } else {
+            editorRef.current?.jumpToLine(targetLine);
+          }
+          // 记录实际落点（目标行可能超过文件总行数而被编辑器截断）。
+          saveProgress(path, currentLineRef.current);
+          suppressProgressRef.current = false;
+        }, 80);
       } catch (err) {
         if (seq !== openSeqRef.current) return;
+        suppressProgressRef.current = false;
         showToast(`无法打开文件：${formatError(err)}`);
       } finally {
         if (seq === openSeqRef.current) setLoadingFile(false);
       }
     },
-    [expandAncestors, saveCurrent, showToast, updateConfig],
+    [expandAncestors, saveCurrent, saveProgress, scrollPreviewToLine, showToast, updateConfig],
   );
 
   // 应用启动初始化：读取配置 → 恢复工作区 → 扫描文件树 → 恢复上次打开的笔记。
@@ -351,12 +436,22 @@ export default function App() {
       try {
         const loaded = await invoke<AppConfig>("load_config");
         if (cancelled) return;
+        const loadedProgress =
+          loaded.readingProgress && typeof loaded.readingProgress === "object"
+            ? loaded.readingProgress
+            : {};
         const merged: AppConfig = {
           ...DEFAULT_CONFIG,
           ...loaded,
           theme: normalizeTheme(loaded.theme ?? DEFAULT_CONFIG.theme),
           editorMode: normalizeMode(loaded.editorMode ?? DEFAULT_CONFIG.editorMode),
           expandedDirs: Array.isArray(loaded.expandedDirs) ? loaded.expandedDirs : [],
+          readingProgress: Object.fromEntries(
+            Object.entries(loadedProgress).map(([key, value]) => [
+              key,
+              Math.max(1, Math.floor(Number(value) || 1)),
+            ]),
+          ),
         };
         configRef.current = merged;
         setConfig(merged);
@@ -426,6 +521,12 @@ export default function App() {
       }
       const scanned = await invoke<TreeNode[]>("scan_workspace", { workspace: ws });
       // 重置所有与旧工作区相关的状态。
+      if (pendingJumpTimerRef.current !== null) {
+        window.clearTimeout(pendingJumpTimerRef.current);
+        pendingJumpTimerRef.current = null;
+      }
+      suppressProgressRef.current = false;
+      currentLineRef.current = 1;
       workspaceRef.current = ws;
       currentPathRef.current = null;
       contentRef.current = "";
@@ -549,6 +650,21 @@ export default function App() {
             setCurrentPath(newCurrent);
             updateConfig({ lastFile: newCurrent });
           }
+          // 同步迁移被重命名文件/文件夹下所有文件的浏览进度键。
+          setConfig((prev) => {
+            let changed = false;
+            const nextProgress: Record<string, number> = {};
+            for (const [key, value] of Object.entries(prev.readingProgress)) {
+              if (isSameOrInside(node.path, key)) {
+                nextProgress[newPath + key.slice(node.path.length)] = value;
+                changed = true;
+              } else {
+                nextProgress[key] = value;
+              }
+            }
+            if (!changed) return prev;
+            return { ...prev, readingProgress: nextProgress };
+          });
           const nextExpanded = new Set(
             Array.from(expandedRef.current).map((item) =>
               isSameOrInside(node.path, item) ? newPath + item.slice(node.path.length) : item,
@@ -585,6 +701,8 @@ export default function App() {
             currentPathRef.current = null;
             contentRef.current = "";
             savedContentRef.current = "";
+            currentLineRef.current = 1;
+            suppressProgressRef.current = false;
             setCurrentPath(null);
             setContent("");
             setSavedContent("");
@@ -592,6 +710,13 @@ export default function App() {
             setActiveHeadingId(null);
             updateConfig({ lastFile: null });
           }
+          // 删除被删文件/文件夹下对应的浏览进度记录。
+          setConfig((prev) => {
+            const entries = Object.entries(prev.readingProgress);
+            const remaining = entries.filter(([key]) => !isSameOrInside(node.path, key));
+            if (remaining.length === entries.length) return prev;
+            return { ...prev, readingProgress: Object.fromEntries(remaining) };
+          });
           const nextExpanded = new Set(
             Array.from(expandedRef.current).filter((item) => !isSameOrInside(node.path, item)),
           );
@@ -716,20 +841,36 @@ export default function App() {
     setContent(next);
   }, []);
 
-  /** 根据编辑器光标行号，高亮光标之前最近的标题大纲项。 */
-  const handleCursorLine = useCallback((line: number) => {
-    if (configRef.current.editorMode === "preview") return;
-    const items = outlineRef.current;
-    const sourceLine = line - 1;
-    let current: OutlineItem | null = null;
-    for (const item of items) {
-      if (item.line <= sourceLine) current = item;
-      else break;
-    }
-    setActiveHeadingId(current ? current.id : null);
-  }, []);
+  /**
+   * 编辑器光标行号变化时：
+   * 1. 更新当前行记录并保存该文件的浏览进度；
+   * 2. 高亮光标之前最近的标题大纲项。
+   */
+  const handleCursorLine = useCallback(
+    (line: number) => {
+      currentLineRef.current = line;
+      const path = currentPathRef.current;
+      if (!suppressProgressRef.current && path) {
+        saveProgress(path, line);
+      }
+      if (configRef.current.editorMode === "preview") return;
+      const items = outlineRef.current;
+      const sourceLine = line - 1;
+      let current: OutlineItem | null = null;
+      for (const item of items) {
+        if (item.line <= sourceLine) current = item;
+        else break;
+      }
+      setActiveHeadingId(current ? current.id : null);
+    },
+    [saveProgress],
+  );
 
-  /** 预览区滚动时，找出当前位于顶部的标题并更新大纲高亮。 */
+  /**
+   * 预览区滚动时：
+   * 1. 找出当前位于顶部的标题并更新大纲高亮；
+   * 2. 用对应标题的源文档行号近似保存浏览进度。
+   */
   const handlePreviewScroll = useCallback(() => {
     const container = previewRef.current;
     if (!container) return;
@@ -745,22 +886,34 @@ export default function App() {
       else break;
     }
     setActiveHeadingId((prev) => (prev === active ? prev : active));
-  }, []);
+    const item = outlineRef.current.find((entry) => entry.id === active);
+    const path = currentPathRef.current;
+    if (item && path && !suppressProgressRef.current) {
+      currentLineRef.current = item.line + 1;
+      saveProgress(path, item.line + 1);
+    }
+  }, [saveProgress]);
 
-  /** 点击大纲条目：编辑区跳转对应行，预览区滚动到对应标题。 */
-  const handleOutlineSelect = useCallback((item: OutlineItem) => {
-    setActiveHeadingId(item.id);
-    const mode = configRef.current.editorMode;
-    if (mode !== "preview") {
-      editorRef.current?.jumpToLine(item.line + 1);
-    }
-    if (mode === "split" || mode === "preview") {
-      window.requestAnimationFrame(() => {
-        const el = previewRef.current?.querySelector<HTMLElement>(`#${item.id}`);
-        el?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-    }
-  }, []);
+  /** 点击大纲条目：编辑区跳转对应行，预览区滚动到对应标题，并记录浏览进度。 */
+  const handleOutlineSelect = useCallback(
+    (item: OutlineItem) => {
+      setActiveHeadingId(item.id);
+      currentLineRef.current = item.line + 1;
+      const path = currentPathRef.current;
+      if (path) saveProgress(path, item.line + 1);
+      const mode = configRef.current.editorMode;
+      if (mode !== "preview") {
+        editorRef.current?.jumpToLine(item.line + 1);
+      }
+      if (mode === "split" || mode === "preview") {
+        window.requestAnimationFrame(() => {
+          const el = previewRef.current?.querySelector<HTMLElement>(`#${item.id}`);
+          el?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      }
+    },
+    [saveProgress],
+  );
 
   /** 拦截预览区链接点击：页内锚点滚动，外部链接交给系统浏览器打开。 */
   const handlePreviewClick = useCallback(
@@ -1008,6 +1161,7 @@ export default function App() {
                       ref={editorRef}
                       value={content}
                       livePreview={config.editorMode === "live"}
+                      initialLine={currentPath ? (config.readingProgress[currentPath] ?? 1) : 1}
                       onChange={handleContentChange}
                       onCursorLine={handleCursorLine}
                     />

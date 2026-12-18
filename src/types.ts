@@ -54,6 +54,8 @@ export interface AppConfig {
   leftWidth: number;
   /** 右栏宽度（px）。 */
   rightWidth: number;
+  /** 各 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。 */
+  readingProgress: Record<string, number>;
 }
 
 /** 配置默认值，需与 Rust 后端默认值保持一致。 */
@@ -67,6 +69,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   expandedDirs: [],
   leftWidth: 240,
   rightWidth: 220,
+  readingProgress: {},
 };
 
 /** 大纲条目：由 Markdown 标题解析得到。 */

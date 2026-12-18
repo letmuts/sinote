@@ -4,6 +4,7 @@
 //! 文件树管理与全文搜索。所有文件操作都会校验目标路径必须位于当前工作区内。
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
@@ -53,6 +54,9 @@ pub struct AppConfig {
     pub left_width: f64,
     #[serde(default = "default_right_width")]
     pub right_width: f64,
+    /// 每个 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。
+    #[serde(default)]
+    pub reading_progress: BTreeMap<String, usize>,
 }
 
 impl Default for AppConfig {
@@ -67,6 +71,7 @@ impl Default for AppConfig {
             expanded_dirs: Vec::new(),
             left_width: default_left_width(),
             right_width: default_right_width(),
+            reading_progress: BTreeMap::new(),
         }
     }
 }
@@ -101,32 +106,46 @@ pub struct SearchHit {
     pub kind: String,
 }
 
-/// 返回配置文件路径，并确保配置目录已经存在。
-fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("无法获取配置目录：{e}"))?;
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
+/// 返回配置文件路径：与主程序可执行文件位于同一目录（便携式配置）。
+fn settings_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "无法获取主程序所在目录".to_string())?;
     Ok(dir.join("settings.json"))
 }
 
-/// 读取应用配置；文件不存在或内容损坏时回退到默认配置。
-#[tauri::command]
-fn load_config(app: tauri::AppHandle) -> AppConfig {
-    let Ok(path) = settings_path(&app) else {
-        return AppConfig::default();
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppConfig::default();
-    };
-    serde_json::from_str::<AppConfig>(&raw).unwrap_or_default()
+/// 旧版本配置路径（应用配置目录），仅用于首次升级时兼容读取。
+fn legacy_settings_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("settings.json"))
 }
 
-/// 将应用配置以格式化 JSON 写入磁盘。
+/// 读取应用配置；优先读取主程序同目录的 settings.json，
+/// 不存在时兼容读取旧版本的应用配置目录。文件损坏或不存在时回退到默认配置。
 #[tauri::command]
-fn save_config(app: tauri::AppHandle, config: AppConfig) -> Result<(), String> {
-    let path = settings_path(&app)?;
+fn load_config(app: tauri::AppHandle) -> AppConfig {
+    let Ok(path) = settings_path() else {
+        return AppConfig::default();
+    };
+    let raw = if path.exists() {
+        fs::read_to_string(&path).ok()
+    } else {
+        legacy_settings_path(&app).and_then(|legacy| fs::read_to_string(legacy).ok())
+    };
+    match raw {
+        Some(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
+        None => AppConfig::default(),
+    }
+}
+
+/// 将应用配置（含工作区信息、界面设置与各文件浏览进度）
+/// 以格式化 JSON 写入主程序同目录的 settings.json。
+#[tauri::command]
+fn save_config(config: AppConfig) -> Result<(), String> {
+    let path = settings_path()?;
     let raw = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("无法序列化配置：{e}"))?;
     fs::write(&path, raw).map_err(|e| format!("无法保存配置：{e}"))

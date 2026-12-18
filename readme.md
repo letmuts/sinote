@@ -3,14 +3,23 @@
 
 一款开源的轻量Markdown笔记软件，基于 Tauri 2 + React + TypeScript 构建。
 
-## 功能
+## 开发与构建
+需要安装以下依赖：
 
-## 开发
-
-```bash
-pnpm install
-pnpm tauri dev
+- Git
+- Node.js LTS（建议 Node 22，至少满足 Vite 8 的要求）
+- pnpm（项目使用 pnpm 和 pnpm-lock.yaml）
+- Rust 稳定版工具链
 ```
+# 安装或更新 Rust
+rustup default stable
+
+# 启用 pnpm
+corepack enable
+# 或使用 npm 安装
+npm install -g pnpm
+```
+
 
 构建：
 

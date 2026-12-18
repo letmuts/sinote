@@ -45,9 +45,22 @@ interface EditorProps {
   value: string;
   /** 是否启用单栏实时渲染模式。 */
   livePreview?: boolean;
+  /** 编辑器首次挂载时定位到的行号（1 起始），用于模式切换后恢复浏览位置。 */
+  initialLine?: number;
   onChange: (value: string) => void;
-  /** 光标所在行变化回调（1 起始行号），用于联动大纲高亮。 */
+  /** 光标所在行变化回调（1 起始行号），用于联动大纲高亮与阅读进度。 */
   onCursorLine?: (line: number) => void;
+}
+
+/** 计算文本中指定行号（1 起始）的行首字符偏移量，超出范围时取首/末行。 */
+function lineStartOffset(text: string, lineNumber: number): number {
+  const lines = text.split("\n");
+  const clamped = Math.max(1, Math.min(Math.floor(lineNumber) || 1, lines.length));
+  let offset = 0;
+  for (let i = 0; i < clamped - 1; i += 1) {
+    offset += lines[i].length + 1;
+  }
+  return offset;
 }
 
 // 编辑器外观主题：颜色全部引用 CSS 变量，以自动适配浅色/深色主题。
@@ -664,7 +677,7 @@ const livePreviewPlugin = ViewPlugin.fromClass(
 const livePreviewExtension = [livePreviewPlugin, liveHtmlBlockField];
 
 export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
-  { value, livePreview = false, onChange, onCursorLine },
+  { value, livePreview = false, initialLine = 1, onChange, onCursorLine },
   ref,
 ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -689,8 +702,11 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     const container = containerRef.current;
     if (!container) return;
 
+    // 首次挂载时根据传入的 initialLine 将光标放到上次浏览行。
+    const startPos = lineStartOffset(value, initialLine);
     const state = EditorState.create({
       doc: value,
+      selection: { anchor: startPos },
       extensions: [
         lineNumbers(),
         highlightActiveLineGutter(),
@@ -720,6 +736,12 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
 
     const view = new EditorView({ state, parent: container });
     viewRef.current = view;
+    // 初始位置不在首行时将其滚动到视口中间（不触发选区变化回调）。
+    if (startPos > 0) {
+      view.dispatch({
+        effects: EditorView.scrollIntoView(startPos, { y: "center" }),
+      });
+    }
 
     return () => {
       view.destroy();
