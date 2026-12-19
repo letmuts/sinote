@@ -7,6 +7,8 @@
  * - 空白字符与标点符号不计入；
  * - 统计前先去除 Markdown 语法标记，只统计可见文本。
  */
+import { parseFrontmatter } from "./frontmatter";
+
 const CJK_PATTERN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/;
 const CJK_GLOBAL = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/g;
 const WORD_PATTERN = /[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g;
@@ -36,9 +38,14 @@ export function stripMarkdown(source: string): string {
     .replace(/[|>*_~#]/g, " ");
 }
 
-/** 按约定口径统计 Markdown 文档字数。 */
+/**
+ * 按约定口径统计 Markdown 文档字数。
+ * YAML Frontmatter 属于元数据，不计入正文字数。
+ */
 export function countWords(source: string): number {
-  const text = stripMarkdown(source);
+  const frontmatter = parseFrontmatter(source);
+  const body = frontmatter.hasFrontmatter ? frontmatter.body : source;
+  const text = stripMarkdown(body);
   let count = 0;
 
   // 先逐个统计中日韩字符。

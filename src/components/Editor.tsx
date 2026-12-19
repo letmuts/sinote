@@ -31,6 +31,7 @@ import { languages } from "@codemirror/language-data";
 import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
+import { parseFrontmatter, type FrontmatterInfo } from "../lib/frontmatter";
 import { findHtmlBlocks, sanitizeHtml, type HtmlBlockRange } from "../lib/markdown";
 
 /** 编辑器实例暴露给父组件的命令式方法。 */
@@ -302,6 +303,56 @@ class HtmlBlockWidget extends WidgetType {
 }
 
 /**
+ * 实时模式下的 Frontmatter 提示 Widget。
+ * 实时模式不展示或编辑 YAML 内容，只用一行提示标识该文档包含元数据，
+ * 并注明可在编辑或分栏模式下查看与编辑。
+ */
+class FrontmatterWidget extends WidgetType {
+  constructor(
+    private readonly fields: string[],
+    private readonly lineCount: number,
+  ) {
+    super();
+  }
+
+  eq(other: WidgetType): boolean {
+    return (
+      other instanceof FrontmatterWidget &&
+      other.lineCount === this.lineCount &&
+      other.fields.join("\u0000") === this.fields.join("\u0000")
+    );
+  }
+
+  get estimatedHeight(): number {
+    return 44;
+  }
+
+  toDOM(): HTMLElement {
+    const wrapper = document.createElement("div");
+    wrapper.className = "cm-live-frontmatter-indicator";
+    wrapper.title = "该文档包含 YAML Frontmatter 元数据，可在编辑或分栏模式下查看与编辑";
+
+    const badge = document.createElement("span");
+    badge.className = "cm-live-frontmatter-badge";
+    badge.textContent = "YAML 元数据";
+
+    const text = document.createElement("span");
+    text.className = "cm-live-frontmatter-text";
+    text.textContent =
+      this.fields.length > 0
+        ? `文档包含元数据：${this.fields.join("、")}`
+        : "文档包含元数据";
+
+    const hint = document.createElement("span");
+    hint.className = "cm-live-frontmatter-hint";
+    hint.textContent = "切换到编辑或分栏模式可编辑";
+
+    wrapper.append(badge, text, hint);
+    return wrapper;
+  }
+}
+
+/**
  * 为一行中的行内 Markdown（行内代码、加粗、斜体、删除线、链接、图片）
  * 生成装饰：隐藏语法标记并给内容应用对应样式，使其看起来像渲染后的文本。
  */
@@ -459,6 +510,18 @@ function addInlineDecorations(text: string, lineFrom: number, out: DecoRange[]) 
 
 // 按文档对象缓存块级 HTML 范围：光标移动时文档对象不变，可避免重复解析。
 const htmlBlockCache = new WeakMap<object, HtmlBlockRange[]>();
+// 按文档对象缓存 Frontmatter 解析结果。
+const frontmatterCache = new WeakMap<object, FrontmatterInfo>();
+
+/** 获取指定文档对象的 Frontmatter 解析结果（带缓存）。 */
+function getFrontmatter(doc: EditorState["doc"]): FrontmatterInfo {
+  let info = frontmatterCache.get(doc);
+  if (!info) {
+    info = parseFrontmatter(doc.toString());
+    frontmatterCache.set(doc, info);
+  }
+  return info;
+}
 
 /**
  * 遍历文档行，为实时模式生成整套装饰。
@@ -494,6 +557,14 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
     const start = Math.min(block.startLine + 1, doc.lines);
     const end = Math.max(start, Math.min(block.endLine, doc.lines));
     for (let n = start; n <= end; n += 1) htmlBlockLines.add(n);
+  }
+
+  // 实时模式下 Frontmatter 由 StateField 替换为元数据提示 Widget，
+  // 这里同样跳过这些行，避免把 `---` 当作水平分隔线处理。
+  const frontmatter = getFrontmatter(doc);
+  if (frontmatter.hasFrontmatter) {
+    const last = Math.min(frontmatter.endLine, doc.lines);
+    for (let n = 1; n <= last; n += 1) htmlBlockLines.add(n);
   }
 
   let inFence = false;
@@ -609,6 +680,23 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
 function buildHtmlBlockDecorations(state: EditorState): DecorationSet {
   const doc = state.doc;
   const ranges: DecoRange[] = [];
+
+  // 实时模式下将 YAML Frontmatter 整体替换为“包含元数据”的提示条，
+  // 不在实时模式中显示或编辑元数据内容。
+  const frontmatter = getFrontmatter(doc);
+  if (frontmatter.hasFrontmatter) {
+    const last = Math.min(frontmatter.endLine, doc.lines);
+    if (last >= 1) {
+      const widget = new FrontmatterWidget(frontmatter.fields, last);
+      ranges.push(
+        Decoration.replace({ widget, block: true }).range(
+          doc.line(1).from,
+          doc.line(last).to,
+        ),
+      );
+    }
+  }
+
   let blocks = htmlBlockCache.get(doc);
   if (!blocks) {
     blocks = findHtmlBlocks(doc.toString());
@@ -673,8 +761,50 @@ const livePreviewPlugin = ViewPlugin.fromClass(
   },
 );
 
-/** 实时模式需要同时启用的扩展：行内渲染插件 + 块级 HTML 字段。 */
+/**
+ * 编辑 / 分栏模式下为 Frontmatter 各行添加标记样式，
+ * 避免 CodeMirror Markdown 语法高亮把 YAML 行误显示为 Setext 标题或水平线。
+ */
+function buildSourceFrontmatterDecorations(state: EditorState): DecorationSet {
+  const doc = state.doc;
+  const frontmatter = getFrontmatter(doc);
+  if (!frontmatter.hasFrontmatter) return Decoration.none;
+  const ranges: DecoRange[] = [];
+  const last = Math.min(frontmatter.endLine, doc.lines);
+  for (let n = 1; n <= last; n += 1) {
+    const line = doc.line(n);
+    const className =
+      n === 1 || n === last ? "cm-frontmatter-delimiter" : "cm-frontmatter-line";
+    ranges.push(Decoration.line({ class: className }).range(line.from));
+  }
+  return Decoration.set(ranges, true);
+}
+
+/** 源代码模式（编辑 / 分栏左侧）的 Frontmatter 行样式插件。 */
+const sourceFrontmatterPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+
+    constructor(view: EditorView) {
+      this.decorations = buildSourceFrontmatterDecorations(view.state);
+    }
+
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.viewportChanged) {
+        this.decorations = buildSourceFrontmatterDecorations(update.state);
+      }
+    }
+  },
+  {
+    decorations: (plugin) => plugin.decorations,
+  },
+);
+
+/** 实时模式需要同时启用的扩展：行内渲染插件 + 块级 HTML / Frontmatter 字段。 */
 const livePreviewExtension = [livePreviewPlugin, liveHtmlBlockField];
+
+/** 编辑 / 分栏模式下启用的扩展：Frontmatter 行样式。 */
+const sourceFrontmatterExtension = [sourceFrontmatterPlugin];
 
 export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   { value, livePreview = false, initialLine = 1, onChange, onCursorLine },
@@ -719,7 +849,9 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         markdown({ codeLanguages: languages }),
         syntaxHighlighting(markdownHighlightStyle),
         editorTheme,
-        liveCompartment.of(livePreview ? livePreviewExtension : []),
+        liveCompartment.of(
+          livePreview ? livePreviewExtension : sourceFrontmatterExtension,
+        ),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         // 监听文档与选区变化，分别同步内容与光标行号。
         EditorView.updateListener.of((update) => {
@@ -756,7 +888,9 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: liveCompartment.reconfigure(livePreview ? livePreviewExtension : []),
+      effects: liveCompartment.reconfigure(
+        livePreview ? livePreviewExtension : sourceFrontmatterExtension,
+      ),
     });
   }, [liveCompartment, livePreview]);
 

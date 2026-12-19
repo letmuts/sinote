@@ -9,6 +9,16 @@ import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
 import MarkdownIt from "markdown-it";
 import type { OutlineItem } from "../types";
+import { parseFrontmatter } from "./frontmatter";
+
+/** 转义文本用于安全插入 HTML。 */
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 /** 使用 highlight.js 高亮围栏代码块；返回空字符串时由 markdown-it 自行转义输出。 */
 function highlightCode(code: string, lang: string): string {
@@ -61,13 +71,17 @@ export interface HtmlBlockRange {
  * 供实时模式在不编辑该块时将其渲染为 HTML Widget。
  */
 export function findHtmlBlocks(source: string): HtmlBlockRange[] {
-  const tokens = md.parse(source, {});
+  const frontmatter = parseFrontmatter(source);
+  const body = frontmatter.hasFrontmatter ? frontmatter.body : source;
+  const lineOffset = frontmatter.hasFrontmatter ? frontmatter.lineOffset : 0;
+  const tokens = md.parse(body, {});
   const blocks: HtmlBlockRange[] = [];
   for (const token of tokens) {
     if (token.type !== "html_block" || !token.map) continue;
     blocks.push({
-      startLine: token.map[0],
-      endLine: token.map[1],
+      // 行号换算回原始文档（包含 Frontmatter 行）。
+      startLine: token.map[0] + lineOffset,
+      endLine: token.map[1] + lineOffset,
       content: token.content,
     });
   }
@@ -95,23 +109,45 @@ function stripInlineMarkdown(raw: string): string {
     .trim();
 }
 
+/** 渲染只读的 Frontmatter 元数据卡片（折叠展示 YAML 原文）。 */
+function renderFrontmatterCard(yaml: string, fields: string[]): string {
+  const summary =
+    fields.length > 0 ? `文档元数据 · ${fields.join("、")}` : "文档元数据";
+  const content = yaml.trimEnd();
+  return (
+    `<details class="frontmatter-card">` +
+    `<summary>${escapeHtml(summary)}</summary>` +
+    `<pre class="frontmatter-yaml"><code>${escapeHtml(content)}</code></pre>` +
+    `</details>\n`
+  );
+}
+
 /**
  * 将 Markdown 源码渲染为安全 HTML 字符串。
+ * YAML Frontmatter 会作为只读元数据卡片单独展示，仅正文交给 markdown-it 渲染；
  * 内嵌 HTML 会保留，但脚本、事件属性、危险协议等会被 DOMPurify 清除。
  */
 export function renderMarkdown(source: string): string {
+  const frontmatter = parseFrontmatter(source);
+  const body = frontmatter.hasFrontmatter ? frontmatter.body : source;
   // 每次渲染都重置标题计数，保证 id 从 0 开始递增。
-  const raw = md.render(source, { headingIndex: 0 });
+  const raw = md.render(body, { headingIndex: 0 });
+  const html = frontmatter.hasFrontmatter
+    ? `${renderFrontmatterCard(frontmatter.yaml, frontmatter.fields)}${raw}`
+    : raw;
   // 保留标题 id、高亮 class 与用户自定义内联样式，其余危险属性由 DOMPurify 过滤。
-  return sanitizeHtml(raw);
+  return sanitizeHtml(html);
 }
 
 /**
  * 从 Markdown 源码中提取标题大纲。
- * 使用 markdown-it 的 token 流解析，天然跳过代码块中的 `#` 内容。
+ * 只解析 Frontmatter 之后的正文，并把行号偏移回原始文档行号。
  */
 export function extractOutline(source: string): OutlineItem[] {
-  const tokens = md.parse(source, {});
+  const frontmatter = parseFrontmatter(source);
+  const body = frontmatter.hasFrontmatter ? frontmatter.body : source;
+  const lineOffset = frontmatter.hasFrontmatter ? frontmatter.lineOffset : 0;
+  const tokens = md.parse(body, {});
   const outline: OutlineItem[] = [];
   let index = 0;
 
@@ -124,7 +160,7 @@ export function extractOutline(source: string): OutlineItem[] {
       id: headingId(index),
       level: Number(token.tag.slice(1)) || 1,
       text: stripInlineMarkdown(raw) || "未命名标题",
-      line: token.map ? token.map[0] : 0,
+      line: (token.map ? token.map[0] : 0) + lineOffset,
     });
     index += 1;
   }

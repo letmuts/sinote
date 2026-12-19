@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
+use uuid::Uuid;
 
 /// 单次搜索最多返回的结果数量，避免大工作区一次返回过多数据。
 const MAX_SEARCH_HITS: usize = 200;
@@ -648,9 +649,171 @@ fn scan_dir(dir: &Path, root: &Path) -> Vec<TreeNode> {
     dirs
 }
 
+/// 源码行片段：记录行（含换行符）在字符串中的起止位置与不含换行符的文本。
+struct SourceLine<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+/// 按行切分字符串并保留每行的字节偏移；兼容 LF 与 CRLF。
+fn split_lines_with_offsets(source: &str) -> Vec<SourceLine<'_>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (idx, _) in source.match_indices('\n') {
+        let end = idx + 1;
+        let raw = &source[start..idx];
+        let text = raw.strip_suffix('\r').unwrap_or(raw);
+        lines.push(SourceLine { start, end, text });
+        start = end;
+    }
+    if start < source.len() {
+        let raw = &source[start..];
+        let text = raw.strip_suffix('\r').unwrap_or(raw);
+        lines.push(SourceLine {
+            start,
+            end: source.len(),
+            text,
+        });
+    }
+    lines
+}
+
+/// 判断行是否为 Frontmatter 分隔线（允许行尾空白）。
+fn is_frontmatter_delimiter(text: &str, allow_dots: bool) -> bool {
+    let trimmed = text.trim_end_matches([' ', '\t']);
+    trimmed == "---" || (allow_dots && trimmed == "...")
+}
+
+/// 获取某行在原文中使用的换行风格。
+fn line_ending(source: &str, line: &SourceLine<'_>) -> &'static str {
+    let slice = &source[line.start..line.end];
+    if slice.ends_with("\r\n") {
+        "\r\n"
+    } else if slice.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+/// 新建 Markdown 笔记的默认内容：包含带 uuid 字段的 YAML Frontmatter。
+fn new_note_content() -> String {
+    format!("---\nuuid: {}\n---\n", Uuid::new_v4())
+}
+
+/**
+ * 检查 Markdown 文本的 YAML Frontmatter 是否包含 uuid 字段：
+ * - 已存在非空 uuid：返回 None（不修改）；
+ * - 存在空 uuid：填充新生成的 UUID；
+ * - 缺少 uuid：在 Frontmatter 起始分隔线后插入 uuid；
+ * - 没有 Frontmatter：在文档顶部新增带 uuid 的 Frontmatter。
+ * 修改时保留原有换行风格、BOM 与正文内容。
+ */
+fn ensure_uuid_in_content(content: &str) -> Option<String> {
+    let (bom, rest) = match content.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", content),
+    };
+    let lines = split_lines_with_offsets(rest);
+    let has_frontmatter = lines
+        .first()
+        .map(|line| is_frontmatter_delimiter(line.text, false) && line.text.trim_end_matches([' ', '\t']) == "---")
+        .unwrap_or(false);
+    let close_index = if has_frontmatter {
+        lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, line)| is_frontmatter_delimiter(line.text, true))
+            .map(|(index, _)| index)
+    } else {
+        None
+    };
+
+    let Some(close_index) = close_index else {
+        // 没有合法 Frontmatter（或分隔线未闭合）：在文档最顶部添加新的 Frontmatter。
+        let eol = if rest.contains("\r\n") { "\r\n" } else { "\n" };
+        let uuid = Uuid::new_v4();
+        let mut out = format!("---{eol}uuid: {uuid}{eol}---{eol}");
+        if !rest.is_empty() {
+            out.push_str(eol);
+            out.push_str(rest);
+        }
+        return Some(format!("{bom}{out}"));
+    };
+
+    // 已有 Frontmatter：先查找顶层 uuid 字段。
+    for line in &lines[1..close_index] {
+        // 忽略注释、空行与缩进的嵌套字段。
+        let trimmed_start = line.text.trim_start();
+        if trimmed_start.is_empty()
+            || trimmed_start.starts_with('#')
+            || line.text.starts_with([' ', '\t'])
+        {
+            continue;
+        }
+        let Some(colon_pos) = line.text.find(':') else {
+            continue;
+        };
+        let key = line.text[..colon_pos]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim();
+        if !key.eq_ignore_ascii_case("uuid") {
+            continue;
+        }
+        let value = line.text[colon_pos + 1..].trim();
+        let unquoted = value.trim_matches('"').trim_matches('\'').trim();
+        if !unquoted.is_empty() {
+            // 已存在有效 uuid，无需修改。
+            return None;
+        }
+        // uuid 字段存在但值为空：填充新 UUID。
+        let uuid = Uuid::new_v4();
+        let eol = line_ending(rest, line);
+        let replacement = format!("uuid: {uuid}{eol}");
+        let updated = format!("{}{}{}", &rest[..line.start], replacement, &rest[line.end..]);
+        return Some(format!("{bom}{updated}"));
+    }
+
+    // Frontmatter 中没有 uuid 字段：在起始分隔线后插入。
+    let uuid = Uuid::new_v4();
+    let eol = {
+        let first_eol = line_ending(rest, &lines[0]);
+        if first_eol.is_empty() {
+            if rest.contains("\r\n") { "\r\n" } else { "\n" }
+        } else {
+            first_eol
+        }
+    };
+    let insert_pos = lines[0].end;
+    let inserted = format!("uuid: {uuid}{eol}");
+    let updated = format!("{}{}{}", &rest[..insert_pos], inserted, &rest[insert_pos..]);
+    Some(format!("{bom}{updated}"))
+}
+
+/// 扫描工作区中所有 Markdown 文件，为缺少 uuid 元数据的文件自动补充 uuid。
+fn ensure_markdown_uuids(workspace: &str) {
+    let root = Path::new(workspace);
+    let mut files = Vec::new();
+    collect_markdown_files(root, root, &mut files);
+    for file in files {
+        let Ok(content) = fs::read_to_string(&file) else {
+            continue;
+        };
+        if let Some(updated) = ensure_uuid_in_content(&content) {
+            let _ = fs::write(&file, updated);
+        }
+    }
+}
+
 /// 扫描工作区目录树的内部实现，便于单元测试直接调用。
+/// 扫描前会先为缺少 uuid 元数据的 Markdown 文件补充 uuid。
 fn scan_workspace_impl(workspace: &str) -> Result<Vec<TreeNode>, String> {
     canonical_workspace(workspace)?;
+    ensure_markdown_uuids(workspace);
     let root = Path::new(workspace);
     Ok(scan_dir(root, root))
 }
@@ -705,7 +868,7 @@ fn create_note(workspace: String, parent_dir: String, name: String) -> Result<St
     if new_path.exists() {
         return Err("同名文件已存在".to_string());
     }
-    fs::write(&new_path, "").map_err(|e| format!("无法创建笔记：{e}"))?;
+    fs::write(&new_path, new_note_content()).map_err(|e| format!("无法创建笔记：{e}"))?;
     Ok(new_path.to_string_lossy().to_string())
 }
 
@@ -937,11 +1100,65 @@ mod tests {
         assert!(tree[0].is_dir);
         assert_eq!(tree[1].name, "a.md");
 
-        // 搜索应命中文件名与正文，同时忽略非 Markdown 文件和隐藏目录。
+        // 扫描会为缺少 uuid 的文件补充 Frontmatter，正文命中行号相应后移。
         let hits = search_workspace_impl(&ws, "needle").unwrap();
         assert!(hits.iter().any(|h| h.rel_path == "sub/needle.md" && h.kind == "file"));
-        assert!(hits.iter().any(|h| h.rel_path == "a.md" && h.line == Some(2)));
+        assert!(hits.iter().any(|h| h.rel_path == "a.md" && h.line == Some(6)));
         assert!(!hits.iter().any(|h| h.rel_path.contains("ignore") || h.rel_path.contains(".hidden")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uuid_frontmatter_is_added_and_preserved() {
+        // 无 Frontmatter：在文档顶部补充 uuid 元数据。
+        let updated = ensure_uuid_in_content("# Hello\n").unwrap();
+        assert!(updated.starts_with("---\n"));
+        assert!(updated.contains("\nuuid: "));
+        assert!(updated.ends_with("---\n\n# Hello\n"));
+        // 已有 uuid 时不重复修改。
+        assert!(ensure_uuid_in_content(&updated).is_none());
+
+        // 已有 YAML Frontmatter 但缺少 uuid：插入到起始分隔线之后并保留原有字段。
+        let original = "---\ntitle: Test\ntags: [a]\n---\n\nBody\n";
+        let updated = ensure_uuid_in_content(original).unwrap();
+        let lines: Vec<&str> = updated.lines().collect();
+        assert_eq!(lines[0], "---");
+        assert!(lines[1].starts_with("uuid: "));
+        assert_eq!(lines[2], "title: Test");
+        assert_eq!(lines[3], "tags: [a]");
+        assert_eq!(lines[4], "---");
+        assert!(ensure_uuid_in_content(&updated).is_none());
+
+        // 空 uuid 字段会被填充。
+        let empty_uuid = "---\ntitle: T\nuuid:\n---\nbody";
+        let filled = ensure_uuid_in_content(empty_uuid).unwrap();
+        assert!(filled.contains("title: T"));
+        assert!(!filled.contains("uuid:\n"));
+        assert!(filled.lines().any(|line| line.starts_with("uuid: ")));
+
+        // CRLF 换行风格保持不变。
+        let crlf = "---\r\ntitle: T\r\n---\r\nbody";
+        let crlf_updated = ensure_uuid_in_content(crlf).unwrap();
+        assert!(crlf_updated.contains("\r\nuuid: "));
+        assert!(!crlf_updated.replace("\r\n", "").contains('\n'));
+
+        // 新建笔记默认带 uuid，扫描工作区会为旧文件补齐 uuid。
+        let dir = setup_workspace();
+        let ws = dir.to_string_lossy().to_string();
+        let note_path = create_note(ws.clone(), ws.clone(), "new".to_string()).unwrap();
+        let note_content = fs::read_to_string(&note_path).unwrap();
+        assert!(note_content.starts_with("---\n"));
+        assert!(note_content.contains("uuid: "));
+        assert!(ensure_uuid_in_content(&note_content).is_none());
+
+        let legacy_path = dir.join("legacy.md");
+        fs::write(&legacy_path, "旧笔记内容\n").unwrap();
+        scan_workspace_impl(&ws).unwrap();
+        let legacy_content = fs::read_to_string(&legacy_path).unwrap();
+        assert!(legacy_content.starts_with("---\n"));
+        assert!(legacy_content.contains("uuid: "));
+        assert!(legacy_content.ends_with("\n旧笔记内容\n"));
 
         let _ = fs::remove_dir_all(&dir);
     }

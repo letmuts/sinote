@@ -2930,6 +2930,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "toml",
+ "uuid",
 ]
 
 [[package]]
