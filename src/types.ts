@@ -36,9 +36,12 @@ export type Theme = "light" | "dark" | "system";
  */
 export type EditorMode = "edit" | "live" | "split" | "preview";
 
-/** 持久化的应用配置（字段与 Rust 后端 `AppConfig` 一一对应）。 */
+/**
+ * 主程序配置（程序数据目录 `config.toml`，字段与 Rust 后端 `AppConfig` 一一对应）。
+ * 只包含与具体工作区无关的应用设置与上次打开的工作区路径。
+ */
 export interface AppConfig {
-  /** 当前工作区绝对路径。 */
+  /** 上次打开的工作区绝对路径。 */
   workspacePath: string | null;
   theme: Theme;
   /** 编辑器字号（px）。 */
@@ -46,29 +49,40 @@ export interface AppConfig {
   editorMode: EditorMode;
   /** 是否开启自动保存。 */
   autoSave: boolean;
-  /** 上次打开的笔记路径。 */
-  lastFile: string | null;
-  /** 左栏文件树中已展开的文件夹路径列表。 */
-  expandedDirs: string[];
   /** 左栏宽度（px）。 */
   leftWidth: number;
   /** 右栏宽度（px）。 */
   rightWidth: number;
-  /** 各 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。 */
-  readingProgress: Record<string, number>;
 }
 
-/** 配置默认值，需与 Rust 后端默认值保持一致。 */
+/** 主程序配置默认值，需与 Rust 后端默认值保持一致。 */
 export const DEFAULT_CONFIG: AppConfig = {
   workspacePath: null,
   theme: "system",
   fontSize: 15,
   editorMode: "live",
   autoSave: true,
-  lastFile: null,
-  expandedDirs: [],
   leftWidth: 240,
   rightWidth: 220,
+};
+
+/**
+ * 工作区配置（工作区根目录 `.sinote.toml`，与 Rust 后端 `WorkspaceConfig` 对应）。
+ * 保存仅与该工作区相关的状态。
+ */
+export interface WorkspaceConfig {
+  /** 上次打开的笔记路径。 */
+  lastFile: string | null;
+  /** 左栏文件树中已展开的文件夹路径列表。 */
+  expandedDirs: string[];
+  /** 各 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。 */
+  readingProgress: Record<string, number>;
+}
+
+/** 工作区配置默认值。 */
+export const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfig = {
+  lastFile: null,
+  expandedDirs: [],
   readingProgress: {},
 };
 

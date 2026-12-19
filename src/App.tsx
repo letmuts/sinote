@@ -15,6 +15,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
@@ -35,6 +36,7 @@ import { extractOutline, renderMarkdown } from "./lib/markdown";
 import { countWords } from "./lib/wordCount";
 import {
   DEFAULT_CONFIG,
+  DEFAULT_WORKSPACE_CONFIG,
   type AppConfig,
   type EditorMode,
   type OutlineItem,
@@ -42,6 +44,7 @@ import {
   type SearchHit,
   type Theme,
   type TreeNode,
+  type WorkspaceConfig,
 } from "./types";
 
 /** 将路径中的反斜杠统一为正斜杠，便于跨平台比较。 */
@@ -93,6 +96,24 @@ function normalizeMode(value: string): EditorMode {
     : "live";
 }
 
+/** 规范化工作区配置，兼容缺失字段或异常数据。 */
+function normalizeWorkspaceConfig(raw: WorkspaceConfig | null | undefined): WorkspaceConfig {
+  const progress =
+    raw?.readingProgress && typeof raw.readingProgress === "object"
+      ? raw.readingProgress
+      : {};
+  return {
+    lastFile: typeof raw?.lastFile === "string" && raw.lastFile ? raw.lastFile : null,
+    expandedDirs: Array.isArray(raw?.expandedDirs) ? raw.expandedDirs : [],
+    readingProgress: Object.fromEntries(
+      Object.entries(progress).map(([key, value]) => [
+        key,
+        Math.max(1, Math.floor(Number(value) || 1)),
+      ]),
+    ),
+  };
+}
+
 /** 文件树右键菜单的位置与目标节点；node 为 null 表示工作区根目录。 */
 interface ContextMenuState {
   x: number;
@@ -101,9 +122,13 @@ interface ContextMenuState {
 }
 
 export default function App() {
-  // ---------- 配置与工作区状态 ----------
+  // ---------- 主程序配置与工作区状态 ----------
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [configLoaded, setConfigLoaded] = useState(false);
+  /** 当前工作区配置（工作区根目录 .sinote.toml）。 */
+  const [workspaceConfig, setWorkspaceConfig] =
+    useState<WorkspaceConfig>(DEFAULT_WORKSPACE_CONFIG);
+  const [workspaceConfigLoaded, setWorkspaceConfigLoaded] = useState(false);
   const [workspace, setWorkspace] = useState<string | null>(null);
   const [workspaceNotice, setWorkspaceNotice] = useState<string | null>(null);
   const [selectingWorkspace, setSelectingWorkspace] = useState(false);
@@ -138,6 +163,8 @@ export default function App() {
   const previewRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const configRef = useRef(config);
+  /** 工作区配置副本，供异步回调（如打开文件、保存进度）读取最新值。 */
+  const workspaceConfigRef = useRef(workspaceConfig);
   const workspaceRef = useRef<string | null>(null);
   const currentPathRef = useRef<string | null>(null);
   const contentRef = useRef("");
@@ -150,12 +177,22 @@ export default function App() {
   const suppressProgressRef = useRef(false);
   /** 打开文件后延迟恢复阅读位置的定时器。 */
   const pendingJumpTimerRef = useRef<number | null>(null);
+  /** 文件系统事件触发的文件树刷新防抖定时器。 */
+  const treeRefreshTimerRef = useRef<number | null>(null);
+  /** 当前文件外部修改检查的防抖定时器。 */
+  const externalCheckTimerRef = useRef<number | null>(null);
+  /** 正在等待用户确认外部修改重载的文件路径，避免重复弹窗。 */
+  const externalPromptPathRef = useRef<string | null>(null);
+  /** 当前弹窗状态副本，供事件回调判断是否已有弹窗打开。 */
+  const dialogRef = useRef<DialogState | null>(null);
   /** 搜索请求序号，用于丢弃过期请求的结果。 */
   const searchReqRef = useRef(0);
   /** 打开文件请求序号，避免快速切换文件时旧结果覆盖新文件。 */
   const openSeqRef = useRef(0);
 
   configRef.current = config;
+  workspaceConfigRef.current = workspaceConfig;
+  dialogRef.current = dialog;
 
   /** 显示一个 5 秒后自动消失的轻提示。 */
   const showToast = useCallback((message: string, kind: "error" | "info" = "error") => {
@@ -168,18 +205,23 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  /** 局部更新配置状态，持久化由下方 effect 统一处理。 */
+  /** 局部更新主程序配置状态，持久化由下方 effect 统一处理。 */
   const updateConfig = useCallback((patch: Partial<AppConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  /** 局部更新当前工作区配置状态。 */
+  const updateWorkspaceConfig = useCallback((patch: Partial<WorkspaceConfig>) => {
+    setWorkspaceConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   /**
-   * 记录某个文件的浏览进度（1 起始行号），写入配置状态并触发防抖持久化。
+   * 记录某个文件的浏览进度（1 起始行号），写入工作区配置并触发防抖持久化。
    * 值未变化时返回原状态，避免无意义的重新渲染。
    */
   const saveProgress = useCallback((filePath: string, line: number) => {
     const value = Math.max(1, Math.floor(line));
-    setConfig((prev) => {
+    setWorkspaceConfig((prev) => {
       if (prev.readingProgress[filePath] === value) return prev;
       return {
         ...prev,
@@ -188,25 +230,46 @@ export default function App() {
     });
   }, []);
 
-  // 配置变化后防抖 300ms 写入后端 settings.json，避免拖动栏宽时频繁写盘。
+  // 主程序配置变化后防抖 300ms 写入程序数据目录 config.toml。
   useEffect(() => {
     if (!configLoaded) return;
     const timer = window.setTimeout(() => {
-      invoke("save_config", { config }).catch((err) => {
+      invoke("save_app_config", { config }).catch((err) => {
         const message = formatError(err);
-        console.error("保存配置失败", err);
-        showToast(`保存配置失败：${message}`);
+        console.error("保存主程序配置失败", err);
+        showToast(`保存主程序配置失败：${message}`);
       });
     }, 300);
     return () => window.clearTimeout(timer);
   }, [config, configLoaded, showToast]);
 
-  // 组件卸载时清理延迟跳转定时器。
+  // 工作区配置变化后防抖 300ms 写入工作区根目录 .sinote.toml。
+  useEffect(() => {
+    if (!workspace || !workspaceConfigLoaded) return;
+    const timer = window.setTimeout(() => {
+      invoke("save_workspace_config", { workspace, config: workspaceConfig }).catch((err) => {
+        const message = formatError(err);
+        console.error("保存工作区配置失败", err);
+        showToast(`保存工作区配置失败：${message}`);
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [workspace, workspaceConfig, workspaceConfigLoaded, showToast]);
+
+  // 组件卸载时清理各类延迟定时器。
   useEffect(
     () => () => {
       if (pendingJumpTimerRef.current !== null) {
         window.clearTimeout(pendingJumpTimerRef.current);
         pendingJumpTimerRef.current = null;
+      }
+      if (treeRefreshTimerRef.current !== null) {
+        window.clearTimeout(treeRefreshTimerRef.current);
+        treeRefreshTimerRef.current = null;
+      }
+      if (externalCheckTimerRef.current !== null) {
+        window.clearTimeout(externalCheckTimerRef.current);
+        externalCheckTimerRef.current = null;
       }
     },
     [],
@@ -228,14 +291,14 @@ export default function App() {
     return undefined;
   }, [config.theme]);
 
-  /** 更新已展开文件夹集合并同步写入配置。 */
+  /** 更新已展开文件夹集合并同步写入工作区配置。 */
   const setExpandedAndPersist = useCallback(
     (next: Set<string>) => {
       expandedRef.current = next;
       setExpanded(next);
-      updateConfig({ expandedDirs: Array.from(next) });
+      updateWorkspaceConfig({ expandedDirs: Array.from(next) });
     },
-    [updateConfig],
+    [updateWorkspaceConfig],
   );
 
   /**
@@ -288,6 +351,13 @@ export default function App() {
       showToast(`刷新文件树失败：${formatError(err)}`);
     }
   }, [showToast]);
+
+  /** 通知 Rust 后端启动（或替换）对工作区的递归目录监听。 */
+  const startWatching = useCallback((ws: string) => {
+    invoke("watch_workspace", { workspace: ws }).catch((err) => {
+      console.error("启动目录监听失败", err);
+    });
+  }, []);
 
   /**
    * 保存当前文档到磁盘。
@@ -383,7 +453,7 @@ export default function App() {
         const text = await invoke<string>("read_file", { workspace: ws, path });
         // 忽略过期请求，防止快速切换时后返回的旧文件覆盖当前文档。
         if (seq !== openSeqRef.current) return;
-        const savedLine = configRef.current.readingProgress[path];
+        const savedLine = workspaceConfigRef.current.readingProgress[path];
         const targetLine =
           line && line > 0 ? line : savedLine && savedLine > 0 ? savedLine : 1;
 
@@ -402,7 +472,7 @@ export default function App() {
         setSavedContent(text);
         setSaveStatus("saved");
         setActiveHeadingId(null);
-        updateConfig({ lastFile: path });
+        updateWorkspaceConfig({ lastFile: path });
         expandAncestors(path, ws);
 
         // 等待编辑器完成内容同步/挂载后再恢复上次浏览位置。
@@ -426,39 +496,165 @@ export default function App() {
         if (seq === openSeqRef.current) setLoadingFile(false);
       }
     },
-    [expandAncestors, saveCurrent, saveProgress, scrollPreviewToLine, showToast, updateConfig],
+    [
+      expandAncestors,
+      saveCurrent,
+      saveProgress,
+      scrollPreviewToLine,
+      showToast,
+      updateWorkspaceConfig,
+    ],
   );
 
-  // 应用启动初始化：读取配置 → 恢复工作区 → 扫描文件树 → 恢复上次打开的笔记。
+  /**
+   * 将磁盘上的最新内容应用到当前编辑器：
+   * 保留当前浏览行、不触发自动保存，并更新保存状态为已保存。
+   */
+  const applyExternalContent = useCallback(
+    (path: string, text: string) => {
+      if (pendingJumpTimerRef.current !== null) {
+        window.clearTimeout(pendingJumpTimerRef.current);
+        pendingJumpTimerRef.current = null;
+      }
+      suppressProgressRef.current = true;
+      contentRef.current = text;
+      savedContentRef.current = text;
+      setContent(text);
+      setSavedContent(text);
+      setSaveStatus("saved");
+      const line = currentLineRef.current;
+      pendingJumpTimerRef.current = window.setTimeout(() => {
+        pendingJumpTimerRef.current = null;
+        if (currentPathRef.current !== path) {
+          suppressProgressRef.current = false;
+          return;
+        }
+        if (configRef.current.editorMode !== "preview") {
+          editorRef.current?.jumpToLine(line);
+        }
+        saveProgress(path, currentLineRef.current);
+        suppressProgressRef.current = false;
+      }, 60);
+    },
+    [saveProgress],
+  );
+
+  /**
+   * 检查当前打开的文件是否被外部程序修改：
+   * - 与编辑器内容一致：说明是自身保存产生的文件事件，忽略；
+   * - 内容不同且本地无未保存修改：自动重新加载并提示；
+   * - 内容不同且本地有未保存修改：弹出确认框让用户决定是否重新加载。
+   */
+  const checkExternalChange = useCallback(async () => {
+    const ws = workspaceRef.current;
+    const path = currentPathRef.current;
+    if (!ws || !path) return;
+    let diskText: string;
+    try {
+      diskText = await invoke<string>("read_file", { workspace: ws, path });
+    } catch {
+      // 文件可能已被外部删除或重命名，文件树刷新会处理。
+      return;
+    }
+    if (currentPathRef.current !== path || workspaceRef.current !== ws) return;
+    if (diskText === contentRef.current || diskText === savedContentRef.current) return;
+
+    const dirty = contentRef.current !== savedContentRef.current;
+    if (!dirty) {
+      applyExternalContent(path, diskText);
+      showToast("检测到外部修改，已重新加载当前文件", "info");
+      return;
+    }
+    if (dialogRef.current || externalPromptPathRef.current === path) return;
+    externalPromptPathRef.current = path;
+    setDialog({
+      kind: "confirm",
+      title: "文件已被外部修改",
+      message:
+        "检测到当前文件在软件外部被修改。是否重新加载磁盘上的最新内容？当前未保存的修改将丢失。",
+      confirmText: "重新加载",
+      onConfirm: async () => {
+        const activeWs = workspaceRef.current;
+        const current = currentPathRef.current;
+        if (!activeWs || !current) throw new Error("当前没有打开的文件");
+        const latest = await invoke<string>("read_file", {
+          workspace: activeWs,
+          path: current,
+        });
+        if (currentPathRef.current === current) {
+          applyExternalContent(current, latest);
+        }
+      },
+    });
+  }, [applyExternalContent, showToast]);
+
+  // 监听 Rust 后端的目录事件：防抖刷新文件树，并在当前文件被外部修改时检查重载。
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<{ kind: string; paths: string[] }>("workspace-fs-event", (event) => {
+      if (disposed) return;
+      const paths = Array.isArray(event.payload?.paths) ? event.payload.paths : [];
+      if (paths.length === 0) return;
+
+      // 大量连续文件事件只触发一次文件树扫描。
+      if (treeRefreshTimerRef.current !== null) {
+        window.clearTimeout(treeRefreshTimerRef.current);
+      }
+      treeRefreshTimerRef.current = window.setTimeout(() => {
+        treeRefreshTimerRef.current = null;
+        if (!disposed) void refreshTree();
+      }, 180);
+
+      // 如果事件路径是当前文件或当前文件所在目录，则进一步检查内容是否被外部修改。
+      const current = currentPathRef.current;
+      if (current && paths.some((changed) => isSameOrInside(changed, current))) {
+        if (externalCheckTimerRef.current !== null) {
+          window.clearTimeout(externalCheckTimerRef.current);
+        }
+        externalCheckTimerRef.current = window.setTimeout(() => {
+          externalCheckTimerRef.current = null;
+          if (!disposed) void checkExternalChange();
+        }, 250);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((err) => {
+        console.error("监听工作区事件失败", err);
+      });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+      if (treeRefreshTimerRef.current !== null) {
+        window.clearTimeout(treeRefreshTimerRef.current);
+        treeRefreshTimerRef.current = null;
+      }
+      if (externalCheckTimerRef.current !== null) {
+        window.clearTimeout(externalCheckTimerRef.current);
+        externalCheckTimerRef.current = null;
+      }
+    };
+  }, [checkExternalChange, refreshTree]);
+
+  // 应用启动初始化：读取主程序配置 → 恢复工作区 → 读取工作区配置 → 扫描文件树 → 恢复上次打开的笔记。
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const loaded = await invoke<AppConfig>("load_config");
+        const loaded = await invoke<AppConfig>("load_app_config");
         if (cancelled) return;
-        const loadedProgress =
-          loaded.readingProgress && typeof loaded.readingProgress === "object"
-            ? loaded.readingProgress
-            : {};
         const merged: AppConfig = {
           ...DEFAULT_CONFIG,
           ...loaded,
+          workspacePath: loaded.workspacePath || null,
           theme: normalizeTheme(loaded.theme ?? DEFAULT_CONFIG.theme),
           editorMode: normalizeMode(loaded.editorMode ?? DEFAULT_CONFIG.editorMode),
-          expandedDirs: Array.isArray(loaded.expandedDirs) ? loaded.expandedDirs : [],
-          readingProgress: Object.fromEntries(
-            Object.entries(loadedProgress).map(([key, value]) => [
-              key,
-              Math.max(1, Math.floor(Number(value) || 1)),
-            ]),
-          ),
         };
         configRef.current = merged;
         setConfig(merged);
-        setConfigLoaded(true);
-        const expandedSet = new Set(merged.expandedDirs);
-        expandedRef.current = expandedSet;
-        setExpanded(expandedSet);
 
         if (merged.workspacePath) {
           try {
@@ -466,11 +662,24 @@ export default function App() {
               workspace: merged.workspacePath,
             });
             if (cancelled) return;
+            const storedWorkspaceConfig = await invoke<WorkspaceConfig>(
+              "load_workspace_config",
+              { workspace: merged.workspacePath },
+            );
+            if (cancelled) return;
+            const wc = normalizeWorkspaceConfig(storedWorkspaceConfig);
             workspaceRef.current = merged.workspacePath;
+            workspaceConfigRef.current = wc;
             setWorkspace(merged.workspacePath);
+            setWorkspaceConfig(wc);
+            setWorkspaceConfigLoaded(true);
             setTree(scanned);
-            if (merged.lastFile) {
-              const target = merged.lastFile;
+            startWatching(merged.workspacePath);
+            const expandedSet = new Set(wc.expandedDirs);
+            expandedRef.current = expandedSet;
+            setExpanded(expandedSet);
+            if (wc.lastFile) {
+              const target = wc.lastFile;
               // 确认上次打开的文件仍存在于文件树中，再恢复打开。
               const exists = (function hasFile(nodes: TreeNode[]): boolean {
                 return nodes.some((node) =>
@@ -485,12 +694,16 @@ export default function App() {
             if (cancelled) return;
             // 上次的工作区已失效：回到欢迎页并提示用户重新选择。
             workspaceRef.current = null;
+            workspaceConfigRef.current = DEFAULT_WORKSPACE_CONFIG;
             setWorkspace(null);
+            setWorkspaceConfig(DEFAULT_WORKSPACE_CONFIG);
+            setWorkspaceConfigLoaded(false);
             setWorkspaceNotice(
               `上次使用的工作区无法访问：\n${merged.workspacePath}\n${formatError(err)}`,
             );
           }
         }
+        if (!cancelled) setConfigLoaded(true);
       } catch (err) {
         if (cancelled) return;
         setConfigLoaded(true);
@@ -500,7 +713,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [openFile]);
+  }, [openFile, startWatching]);
 
   /** 弹出系统文件夹选择框并切换到新的工作区。 */
   const chooseWorkspace = useCallback(async () => {
@@ -514,12 +727,37 @@ export default function App() {
       });
       const ws = typeof selected === "string" ? selected : null;
       if (!ws) return;
-      // 切换工作区前保存旧工作区当前文档的修改。
-      if (workspaceRef.current && contentRef.current !== savedContentRef.current) {
-        const ok = await saveCurrent();
-        if (!ok) return;
+
+      // 切换前保存旧工作区当前文档的修改和最新浏览进度。
+      const oldWorkspace = workspaceRef.current;
+      if (oldWorkspace) {
+        if (currentPathRef.current) {
+          const oldConfig: WorkspaceConfig = {
+            ...workspaceConfigRef.current,
+            readingProgress: {
+              ...workspaceConfigRef.current.readingProgress,
+              [currentPathRef.current]: Math.max(1, currentLineRef.current),
+            },
+          };
+          await invoke("save_workspace_config", {
+            workspace: oldWorkspace,
+            config: oldConfig,
+          }).catch((err) => {
+            console.error("保存旧工作区配置失败", err);
+          });
+        }
+        if (contentRef.current !== savedContentRef.current) {
+          const ok = await saveCurrent();
+          if (!ok) return;
+        }
       }
+
       const scanned = await invoke<TreeNode[]>("scan_workspace", { workspace: ws });
+      const storedWorkspaceConfig = await invoke<WorkspaceConfig>("load_workspace_config", {
+        workspace: ws,
+      });
+      const wc = normalizeWorkspaceConfig(storedWorkspaceConfig);
+
       // 重置所有与旧工作区相关的状态。
       if (pendingJumpTimerRef.current !== null) {
         window.clearTimeout(pendingJumpTimerRef.current);
@@ -528,24 +766,42 @@ export default function App() {
       suppressProgressRef.current = false;
       currentLineRef.current = 1;
       workspaceRef.current = ws;
+      workspaceConfigRef.current = wc;
       currentPathRef.current = null;
       contentRef.current = "";
       savedContentRef.current = "";
-      expandedRef.current = new Set();
+      const expandedSet = new Set(wc.expandedDirs);
+      expandedRef.current = expandedSet;
       setWorkspace(ws);
       setWorkspaceNotice(null);
+      setWorkspaceConfig(wc);
+      setWorkspaceConfigLoaded(true);
       setTree(scanned);
       setCurrentPath(null);
       setContent("");
       setSavedContent("");
       setSaveStatus("saved");
       setActiveHeadingId(null);
-      setExpanded(new Set());
+      setExpanded(expandedSet);
       setSearchQuery("");
       setSearchHits([]);
       setSearchOpen(false);
       setSettingsOpen(false);
-      updateConfig({ workspacePath: ws, lastFile: null, expandedDirs: [] });
+      updateConfig({ workspacePath: ws });
+      startWatching(ws);
+
+      // 恢复该工作区上次打开的笔记（若仍存在）。
+      if (wc.lastFile) {
+        const target = wc.lastFile;
+        const exists = (function hasFile(nodes: TreeNode[]): boolean {
+          return nodes.some((node) =>
+            node.isDir ? hasFile(node.children) : node.path === target,
+          );
+        })(scanned);
+        if (exists) {
+          void openFile(target);
+        }
+      }
     } catch (err) {
       if (workspaceRef.current) {
         showToast(`无法打开工作区：${formatError(err)}`);
@@ -555,7 +811,7 @@ export default function App() {
     } finally {
       setSelectingWorkspace(false);
     }
-  }, [saveCurrent, selectingWorkspace, showToast, updateConfig]);
+  }, [openFile, saveCurrent, selectingWorkspace, showToast, startWatching, updateConfig]);
 
   /** 获取新建文件/文件夹时应使用的默认父目录（当前文档所在目录或工作区根目录）。 */
   const getActiveDirectory = useCallback((): string => {
@@ -648,10 +904,10 @@ export default function App() {
             const newCurrent = newPath + current.slice(node.path.length);
             currentPathRef.current = newCurrent;
             setCurrentPath(newCurrent);
-            updateConfig({ lastFile: newCurrent });
+            updateWorkspaceConfig({ lastFile: newCurrent });
           }
           // 同步迁移被重命名文件/文件夹下所有文件的浏览进度键。
-          setConfig((prev) => {
+          setWorkspaceConfig((prev) => {
             let changed = false;
             const nextProgress: Record<string, number> = {};
             for (const [key, value] of Object.entries(prev.readingProgress)) {
@@ -675,7 +931,7 @@ export default function App() {
         },
       });
     },
-    [refreshTree, setExpandedAndPersist, updateConfig],
+    [refreshTree, setExpandedAndPersist, updateWorkspaceConfig],
   );
 
   /**
@@ -708,10 +964,10 @@ export default function App() {
             setSavedContent("");
             setSaveStatus("saved");
             setActiveHeadingId(null);
-            updateConfig({ lastFile: null });
+            updateWorkspaceConfig({ lastFile: null });
           }
           // 删除被删文件/文件夹下对应的浏览进度记录。
-          setConfig((prev) => {
+          setWorkspaceConfig((prev) => {
             const entries = Object.entries(prev.readingProgress);
             const remaining = entries.filter(([key]) => !isSameOrInside(node.path, key));
             if (remaining.length === entries.length) return prev;
@@ -725,7 +981,7 @@ export default function App() {
         },
       });
     },
-    [refreshTree, setExpandedAndPersist, updateConfig],
+    [refreshTree, setExpandedAndPersist, updateWorkspaceConfig],
   );
 
   /** 分发“文件”下拉菜单中的动作。 */
@@ -1161,7 +1417,9 @@ export default function App() {
                       ref={editorRef}
                       value={content}
                       livePreview={config.editorMode === "live"}
-                      initialLine={currentPath ? (config.readingProgress[currentPath] ?? 1) : 1}
+                      initialLine={
+                        currentPath ? (workspaceConfig.readingProgress[currentPath] ?? 1) : 1
+                      }
                       onChange={handleContentChange}
                       onCursorLine={handleCursorLine}
                     />
@@ -1375,7 +1633,15 @@ export default function App() {
         />
       )}
 
-      {dialog && <Dialog dialog={dialog} onClose={() => setDialog(null)} />}
+      {dialog && (
+        <Dialog
+          dialog={dialog}
+          onClose={() => {
+            setDialog(null);
+            externalPromptPathRef.current = null;
+          }}
+        />
+      )}
 
       {toast && (
         <div className={`toast toast-${toast.kind}`} onClick={() => setToast(null)}>

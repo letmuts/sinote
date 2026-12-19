@@ -2,12 +2,15 @@
 //!
 //! 负责应用配置持久化、工作区目录扫描、Markdown 文件读写、
 //! 文件树管理与全文搜索。所有文件操作都会校验目标路径必须位于当前工作区内。
+//! 
 
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use tauri::Manager;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use tauri::{Emitter, Manager};
 
 /// 单次搜索最多返回的结果数量，避免大工作区一次返回过多数据。
 const MAX_SEARCH_HITS: usize = 200;
@@ -32,7 +35,8 @@ fn default_right_width() -> f64 {
     220.0
 }
 
-/// 应用配置，最终序列化保存在系统应用配置目录的 `settings.json` 中。
+/// 主程序配置文件（程序数据目录下的 `config.toml`）。
+/// 只保存与具体工作区无关的应用设置和上次打开的工作区路径。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -46,17 +50,10 @@ pub struct AppConfig {
     pub editor_mode: String,
     #[serde(default = "default_auto_save")]
     pub auto_save: bool,
-    #[serde(default)]
-    pub last_file: Option<String>,
-    #[serde(default)]
-    pub expanded_dirs: Vec<String>,
     #[serde(default = "default_left_width")]
     pub left_width: f64,
     #[serde(default = "default_right_width")]
     pub right_width: f64,
-    /// 每个 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。
-    #[serde(default)]
-    pub reading_progress: BTreeMap<String, usize>,
 }
 
 impl Default for AppConfig {
@@ -67,13 +64,154 @@ impl Default for AppConfig {
             font_size: default_font_size(),
             editor_mode: default_editor_mode(),
             auto_save: default_auto_save(),
-            last_file: None,
-            expanded_dirs: Vec::new(),
             left_width: default_left_width(),
             right_width: default_right_width(),
-            reading_progress: BTreeMap::new(),
         }
     }
+}
+
+/// 工作区配置文件（工作区根目录下的 `.sinote.toml`）。
+/// 保存仅与当前工作区相关的状态：上次打开文件、展开目录和阅读进度。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceConfig {
+    #[serde(default)]
+    pub last_file: Option<String>,
+    #[serde(default)]
+    pub expanded_dirs: Vec<String>,
+    /// 每个 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。
+    #[serde(default)]
+    pub reading_progress: BTreeMap<String, usize>,
+}
+
+/// 旧版 settings.json 配置结构，仅用于首次升级时迁移到新的 TOML 配置。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyConfig {
+    #[serde(default)]
+    workspace_path: Option<String>,
+    #[serde(default = "default_theme")]
+    theme: String,
+    #[serde(default = "default_font_size")]
+    font_size: u32,
+    #[serde(default = "default_editor_mode")]
+    editor_mode: String,
+    #[serde(default = "default_auto_save")]
+    auto_save: bool,
+    #[serde(default)]
+    last_file: Option<String>,
+    #[serde(default)]
+    expanded_dirs: Vec<String>,
+    #[serde(default = "default_left_width")]
+    left_width: f64,
+    #[serde(default = "default_right_width")]
+    right_width: f64,
+    #[serde(default)]
+    reading_progress: BTreeMap<String, usize>,
+}
+
+/// 工作区文件系统事件通知负载，发送给前端用于刷新文件树和检查外部修改。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FsEventPayload {
+    kind: String,
+    paths: Vec<String>,
+}
+
+/// 后台目录监听器状态：保存当前工作区的 watcher，替换或退出时自动释放。
+#[derive(Default)]
+struct WorkspaceWatcherState {
+    watcher: Mutex<Option<RecommendedWatcher>>,
+}
+
+/// 判断事件路径是否位于需要忽略的目录内（隐藏目录、node_modules、target）。
+fn is_relevant_event_path(path: &Path, root: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        // 路径表示形式不一致时保守放行，由前端按实际路径过滤。
+        return true;
+    };
+    for component in rel.components() {
+        if let Component::Normal(name) = component {
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 前端可调用的命令：启动或替换对指定工作区的递归目录监听。
+/// 目录变化会通过 `workspace-fs-event` 事件发送给前端。
+#[tauri::command]
+fn watch_workspace(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, WorkspaceWatcherState>,
+    workspace: String,
+) -> Result<(), String> {
+    canonical_workspace(&workspace)?;
+    let root = PathBuf::from(&workspace);
+    let callback_root = root.clone();
+    let app_handle = app.clone();
+
+    let mut watcher = notify::recommended_watcher(
+        move |result: Result<notify::Event, notify::Error>| {
+            let Ok(event) = result else {
+                return;
+            };
+            // 忽略读取文件产生的访问事件，避免自读触发无效刷新。
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            let paths: Vec<String> = event
+                .paths
+                .into_iter()
+                .filter(|path| is_relevant_event_path(path, &callback_root))
+                .map(|path| path.to_string_lossy().to_string())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            let kind = match event.kind {
+                EventKind::Create(_) => "create",
+                EventKind::Modify(_) => "modify",
+                EventKind::Remove(_) => "remove",
+                EventKind::Any => "any",
+                _ => "other",
+            };
+            let _ = app_handle.emit(
+                "workspace-fs-event",
+                FsEventPayload {
+                    kind: kind.to_string(),
+                    paths,
+                },
+            );
+        },
+    )
+    .map_err(|e| format!("无法创建目录监听器：{e}"))?;
+
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .map_err(|e| format!("无法监听工作区目录：{e}"))?;
+
+    let mut guard = state
+        .watcher
+        .lock()
+        .map_err(|_| "目录监听状态不可用".to_string())?;
+    // 替换旧工作区的 watcher，旧 watcher 被丢弃后自动停止监听。
+    *guard = Some(watcher);
+    Ok(())
+}
+
+/// 前端可调用的命令：停止当前工作区目录监听。
+#[tauri::command]
+fn unwatch_workspace(state: tauri::State<'_, WorkspaceWatcherState>) -> Result<(), String> {
+    let mut guard = state
+        .watcher
+        .lock()
+        .map_err(|_| "目录监听状态不可用".to_string())?;
+    *guard = None;
+    Ok(())
 }
 
 /// 文件树节点，文件夹在前、文件在后。
@@ -106,78 +244,276 @@ pub struct SearchHit {
     pub kind: String,
 }
 
-/// 主配置路径：与主程序可执行文件位于同一目录（便携式配置优先）。
-fn primary_settings_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径：{e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| "无法获取主程序所在目录".to_string())?;
-    Ok(dir.join("settings.json"))
+/// 工作区配置文件名，存放在工作区根目录；以点开头可被目录监听与文件树自动忽略。
+const WORKSPACE_CONFIG_FILE: &str = ".sinote.toml";
+/// 主程序配置文件名，存放在程序数据目录。
+const APP_CONFIG_FILE: &str = "config.toml";
+
+/// 将字符串转义为合法的 TOML 基本字符串（双引号包裹）。
+fn toml_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                if (c as u32) <= 0xFFFF {
+                    out.push_str(&format!("\\u{:04X}", c as u32));
+                } else {
+                    out.push_str(&format!("\\U{:08X}", c as u32));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-/// 后备配置路径：当前用户的系统应用配置目录。
-/// 当主程序安装在只读目录（如 Program Files）时，改用该目录保存配置。
-fn fallback_settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("无法获取用户配置目录：{e}"))?;
-    Ok(dir.join("settings.json"))
+/// 格式化 TOML 浮点数，保证整数形式的值也带有小数点（如 `240.0`）。
+fn format_toml_float(value: f64) -> String {
+    if !value.is_finite() {
+        return "0.0".to_string();
+    }
+    let text = value.to_string();
+    if text.contains('.') || text.contains('e') || text.contains('E') {
+        text
+    } else {
+        format!("{text}.0")
+    }
 }
 
-/// 读取单个配置文件及其修改时间；文件不存在、无法读取或格式损坏时返回 None。
-fn read_config_file(path: &Path) -> Option<(AppConfig, std::time::SystemTime)> {
+/// 生成带中文注释的主程序配置 TOML 文本。
+fn serialize_app_config_toml(config: &AppConfig) -> String {
+    let mut out = String::new();
+    out.push_str("# Sinote 主程序配置文件\n");
+    out.push_str("# 保存在程序数据目录中，包含与具体工作区无关的应用设置。\n\n");
+
+    out.push_str("# 上次打开的工作区文件夹路径（留空表示尚未选择工作区）\n");
+    match &config.workspace_path {
+        Some(path) if !path.is_empty() => {
+            out.push_str(&format!("workspacePath = {}\n\n", toml_quote(path)));
+        }
+        _ => out.push_str("# workspacePath = \"\"\n\n"),
+    }
+
+    out.push_str("# 外观主题：light（浅色）/ dark（深色）/ system（跟随系统）\n");
+    out.push_str(&format!("theme = {}\n\n", toml_quote(&config.theme)));
+
+    out.push_str("# 编辑器字号（单位：像素）\n");
+    out.push_str(&format!("fontSize = {}\n\n", config.font_size));
+
+    out.push_str("# 默认编辑模式：edit（编辑）/ live（实时）/ split（分栏）/ preview（预览）\n");
+    out.push_str(&format!("editorMode = {}\n\n", toml_quote(&config.editor_mode)));
+
+    out.push_str("# 是否开启自动保存：true（开启）/ false（关闭）\n");
+    out.push_str(&format!("autoSave = {}\n\n", config.auto_save));
+
+    out.push_str("# 左侧文件树宽度（单位：像素）\n");
+    out.push_str(&format!(
+        "leftWidth = {}\n\n",
+        format_toml_float(config.left_width)
+    ));
+
+    out.push_str("# 右侧大纲宽度（单位：像素）\n");
+    out.push_str(&format!(
+        "rightWidth = {}\n",
+        format_toml_float(config.right_width)
+    ));
+
+    out
+}
+
+/// 生成带中文注释的工作区配置 TOML 文本。
+fn serialize_workspace_config_toml(config: &WorkspaceConfig) -> String {
+    let mut out = String::new();
+    out.push_str("# Sinote 工作区配置文件\n");
+    out.push_str("# 保存在当前工作区根目录，记录仅与该工作区相关的状态。\n\n");
+
+    out.push_str("# 上次打开的笔记路径（留空表示未记录）\n");
+    match &config.last_file {
+        Some(path) if !path.is_empty() => {
+            out.push_str(&format!("lastFile = {}\n\n", toml_quote(path)));
+        }
+        _ => out.push_str("# lastFile = \"\"\n\n"),
+    }
+
+    out.push_str("# 文件树中已展开的文件夹路径列表\n");
+    if config.expanded_dirs.is_empty() {
+        out.push_str("expandedDirs = []\n\n");
+    } else {
+        out.push_str("expandedDirs = [\n");
+        for dir in &config.expanded_dirs {
+            out.push_str(&format!("  {},\n", toml_quote(dir)));
+        }
+        out.push_str("]\n\n");
+    }
+
+    out.push_str("# 每个 Markdown 文件的浏览进度（键为文件路径，值为 1 起始的行号）\n");
+    out.push_str("[readingProgress]\n");
+    for (path, line) in &config.reading_progress {
+        out.push_str(&format!(
+            "{} = {}\n",
+            toml_quote(path),
+            line
+        ));
+    }
+
+    out
+}
+
+/// 解析 AppConfig TOML；解析失败时返回 None。
+fn parse_app_config_toml(raw: &str) -> Option<AppConfig> {
+    toml::from_str::<AppConfig>(raw).ok()
+}
+
+/// 解析 WorkspaceConfig TOML；解析失败时返回 None。
+fn parse_workspace_config_toml(raw: &str) -> Option<WorkspaceConfig> {
+    toml::from_str::<WorkspaceConfig>(raw).ok()
+}
+
+/// 主程序配置目录：程序数据目录（由 Tauri 按应用标识符提供）。
+fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取程序数据目录：{e}"))
+}
+
+/// 主程序配置文件路径：`<程序数据目录>/config.toml`。
+fn app_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join(APP_CONFIG_FILE))
+}
+
+/// 工作区配置文件路径：`<工作区根目录>/.sinote.toml`。
+fn workspace_config_path(workspace: &str) -> Result<PathBuf, String> {
+    canonical_workspace(workspace)?;
+    Ok(Path::new(workspace).join(WORKSPACE_CONFIG_FILE))
+}
+
+/// 写入主程序 TOML 配置文件（自动创建程序数据目录）。
+fn write_app_config_file(app: &tauri::AppHandle, config: &AppConfig) -> Result<(), String> {
+    let dir = app_data_dir(app)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建程序数据目录：{e}"))?;
+    let path = dir.join(APP_CONFIG_FILE);
+    fs::write(&path, serialize_app_config_toml(config))
+        .map_err(|e| format!("无法保存主程序配置：{e}"))
+}
+
+/// 写入工作区 TOML 配置文件。
+fn write_workspace_config_file(workspace: &str, config: &WorkspaceConfig) -> Result<(), String> {
+    let path = workspace_config_path(workspace)?;
+    fs::write(&path, serialize_workspace_config_toml(config))
+        .map_err(|e| format!("无法保存工作区配置：{e}"))
+}
+
+/// 读取单个旧版 JSON 配置及其修改时间；不存在或损坏时返回 None。
+fn read_legacy_config_file(path: &Path) -> Option<(LegacyConfig, std::time::SystemTime)> {
     let modified = fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let raw = fs::read_to_string(path).ok()?;
-    let config = serde_json::from_str::<AppConfig>(&raw).ok()?;
+    let config = serde_json::from_str::<LegacyConfig>(&raw).ok()?;
     Some((config, modified))
 }
 
-/// 读取应用配置：
-/// 同时检查主程序同目录与用户配置目录两个候选文件，优先采用修改时间较新的有效配置。
-/// 这样便携模式优先使用同目录配置，安装到只读目录时则使用用户目录中的后备配置。
-#[tauri::command]
-fn load_config(app: tauri::AppHandle) -> AppConfig {
-    let primary = primary_settings_path()
-        .ok()
-        .and_then(|path| read_config_file(&path));
-    let fallback = fallback_settings_path(&app)
-        .ok()
-        .and_then(|path| read_config_file(&path));
-    match (primary, fallback) {
-        (Some((primary_config, primary_time)), Some((fallback_config, fallback_time))) => {
-            if fallback_time > primary_time {
-                fallback_config
-            } else {
-                primary_config
+/// 查找旧版 settings.json（主程序同目录或旧用户配置目录），取修改时间最新者。
+fn find_legacy_config(app: &tauri::AppHandle) -> Option<LegacyConfig> {
+    let mut candidates: Vec<(LegacyConfig, std::time::SystemTime)> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Some(found) = read_legacy_config_file(&dir.join("settings.json")) {
+                candidates.push(found);
             }
         }
-        (Some((config, _)), None) | (None, Some((config, _))) => config,
-        (None, None) => AppConfig::default(),
     }
+    if let Ok(dir) = app.path().app_config_dir() {
+        if let Some(found) = read_legacy_config_file(&dir.join("settings.json")) {
+            candidates.push(found);
+        }
+    }
+    candidates
+        .into_iter()
+        .max_by_key(|(_, modified)| *modified)
+        .map(|(config, _)| config)
 }
 
-/// 将应用配置（含工作区信息、界面设置与各文件浏览进度）写入磁盘。
-/// 优先写入主程序同目录；若该目录不可写（权限不足），自动回退到当前用户配置目录。
+/// 前端可调用的命令：读取主程序配置（程序数据目录 `config.toml`）。
+/// 若新的 TOML 配置不存在，会尝试从旧版 settings.json 迁移并生成新的配置文件。
 #[tauri::command]
-fn save_config(app: tauri::AppHandle, config: AppConfig) -> Result<(), String> {
-    let raw = serde_json::to_string_pretty(&config)
-        .map_err(|e| format!("无法序列化配置：{e}"))?;
+fn load_app_config(app: tauri::AppHandle) -> AppConfig {
+    let path = match app_config_path(&app) {
+        Ok(path) => path,
+        Err(_) => return AppConfig::default(),
+    };
 
-    if let Ok(primary) = primary_settings_path() {
-        if fs::write(&primary, &raw).is_ok() {
-            return Ok(());
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(config) = parse_app_config_toml(&raw) {
+            return config;
         }
     }
 
-    let fallback = fallback_settings_path(&app)?;
-    if let Some(parent) = fallback.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("无法创建用户配置目录：{e}"))?;
+    // 新配置不存在或无法解析：尝试兼容迁移旧版 settings.json。
+    if let Some(legacy) = find_legacy_config(&app) {
+        let app_config = AppConfig {
+            workspace_path: legacy
+                .workspace_path
+                .filter(|path| !path.is_empty()),
+            theme: legacy.theme,
+            font_size: legacy.font_size,
+            editor_mode: legacy.editor_mode,
+            auto_save: legacy.auto_save,
+            left_width: legacy.left_width,
+            right_width: legacy.right_width,
+        };
+        let workspace_config = WorkspaceConfig {
+            last_file: legacy.last_file.filter(|path| !path.is_empty()),
+            expanded_dirs: legacy.expanded_dirs,
+            reading_progress: legacy.reading_progress,
+        };
+        let _ = write_app_config_file(&app, &app_config);
+        if let Some(workspace) = app_config.workspace_path.as_deref() {
+            // 仅在工作区目录存在时写入工作区配置；失败不影响启动。
+            let _ = write_workspace_config_file(workspace, &workspace_config);
+        }
+        return app_config;
     }
-    fs::write(&fallback, raw).map_err(|e| format!("无法保存配置：{e}"))
+
+    let default_config = AppConfig::default();
+    // 首次启动时创建带注释的默认主程序配置文件。
+    let _ = write_app_config_file(&app, &default_config);
+    default_config
+}
+
+/// 前端可调用的命令：保存主程序配置到程序数据目录 `config.toml`。
+#[tauri::command]
+fn save_app_config(app: tauri::AppHandle, config: AppConfig) -> Result<(), String> {
+    write_app_config_file(&app, &config)
+}
+
+/// 前端可调用的命令：读取工作区配置 `<工作区>/.sinote.toml`。
+/// 文件不存在时返回默认配置并生成带注释的默认文件。
+#[tauri::command]
+fn load_workspace_config(workspace: String) -> Result<WorkspaceConfig, String> {
+    let path = workspace_config_path(&workspace)?;
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(config) = parse_workspace_config_toml(&raw) {
+            return Ok(config);
+        }
+    }
+    let default_config = WorkspaceConfig::default();
+    let _ = write_workspace_config_file(&workspace, &default_config);
+    Ok(default_config)
+}
+
+/// 前端可调用的命令：保存工作区配置到 `<工作区>/.sinote.toml`。
+#[tauri::command]
+fn save_workspace_config(workspace: String, config: WorkspaceConfig) -> Result<(), String> {
+    write_workspace_config_file(&workspace, &config)
 }
 
 /// 校验工作区存在且为文件夹，并返回规范化后的绝对路径。
@@ -609,6 +945,66 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn config_toml_roundtrip_and_comments() {
+        // 主程序配置：Windows 路径中的反斜杠需要正确转义并可往返解析。
+        let app = AppConfig {
+            workspace_path: Some("D:\\笔记\\工作区".to_string()),
+            theme: "dark".to_string(),
+            font_size: 17,
+            editor_mode: "split".to_string(),
+            auto_save: false,
+            left_width: 300.0,
+            right_width: 180.5,
+        };
+        let app_text = serialize_app_config_toml(&app);
+        assert!(app_text.contains("# 外观主题"));
+        assert!(app_text.contains("# 默认编辑模式"));
+        assert!(app_text.contains("workspacePath = \"D:\\\\笔记\\\\工作区\""));
+        let parsed_app = parse_app_config_toml(&app_text).unwrap();
+        assert_eq!(parsed_app.workspace_path, app.workspace_path);
+        assert_eq!(parsed_app.theme, app.theme);
+        assert_eq!(parsed_app.font_size, app.font_size);
+        assert_eq!(parsed_app.editor_mode, app.editor_mode);
+        assert_eq!(parsed_app.auto_save, app.auto_save);
+        assert_eq!(parsed_app.left_width, app.left_width);
+        assert_eq!(parsed_app.right_width, app.right_width);
+
+        // 默认配置中被注释掉的 workspacePath 应解析为 None。
+        let default_text = serialize_app_config_toml(&AppConfig::default());
+        assert!(parse_app_config_toml(&default_text)
+            .unwrap()
+            .workspace_path
+            .is_none());
+
+        // 工作区配置：数组、带反斜杠的路径键与阅读进度数字。
+        let workspace = WorkspaceConfig {
+            last_file: Some("D:\\笔记\\工作区\\a.md".to_string()),
+            expanded_dirs: vec![
+                "D:\\笔记\\工作区\\目录".to_string(),
+                "D:\\笔记\\工作区\\目录2".to_string(),
+            ],
+            reading_progress: BTreeMap::from([
+                ("D:\\笔记\\工作区\\a.md".to_string(), 40usize),
+                ("D:\\笔记\\工作区\\b.md".to_string(), 1usize),
+            ]),
+        };
+        let workspace_text = serialize_workspace_config_toml(&workspace);
+        assert!(workspace_text.contains("# 文件树中已展开的文件夹路径列表"));
+        assert!(workspace_text.contains("# 每个 Markdown 文件的浏览进度"));
+        let parsed_workspace = parse_workspace_config_toml(&workspace_text).unwrap();
+        assert_eq!(parsed_workspace.last_file, workspace.last_file);
+        assert_eq!(parsed_workspace.expanded_dirs, workspace.expanded_dirs);
+        assert_eq!(parsed_workspace.reading_progress, workspace.reading_progress);
+
+        // 空工作区配置中注释掉的 lastFile 同样解析为 None。
+        let default_workspace_text = serialize_workspace_config_toml(&WorkspaceConfig::default());
+        assert!(parse_workspace_config_toml(&default_workspace_text)
+            .unwrap()
+            .last_file
+            .is_none());
+    }
 }
 
 /// 应用入口：注册打开链接/文件对话框插件，并暴露所有后端命令。
@@ -617,9 +1013,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .manage(WorkspaceWatcherState::default())
         .invoke_handler(tauri::generate_handler![
-            load_config,
-            save_config,
+            load_app_config,
+            save_app_config,
+            load_workspace_config,
+            save_workspace_config,
             scan_workspace,
             read_file,
             write_file,
@@ -627,7 +1026,9 @@ pub fn run() {
             create_folder,
             rename_entry,
             delete_entry,
-            search_workspace
+            search_workspace,
+            watch_workspace,
+            unwatch_workspace
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
