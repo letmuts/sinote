@@ -2,6 +2,7 @@
 思念，思考，思记。
 
 Sinote是一款开源的轻量Markdown笔记软件，基于 Tauri 2 + React + TypeScript 构建。
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
 ## 开发与构建
 需要安装以下依赖：
@@ -38,3 +39,6 @@ pnpm tauri build
 
 ## 开发计划
 见[version.md](doc/version.md)
+
+## License
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
