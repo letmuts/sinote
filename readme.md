@@ -35,3 +35,6 @@ pnpm tauri build
 | `Ctrl/Cmd + N` | 新建笔记 |
 | `Ctrl/Cmd + K` | 聚焦搜索栏 |
 | `Esc` | 关闭菜单 / 弹窗 / 搜索面板 |
+
+## 开发计划
+见[version.md](doc/version.md)
