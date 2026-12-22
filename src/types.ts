@@ -39,6 +39,9 @@ export type EditorMode = "edit" | "live" | "split" | "preview";
 /**
  * 主程序配置（程序数据目录 `config.toml`，字段与 Rust 后端 `AppConfig` 一一对应）。
  * 只包含与具体工作区无关的应用设置与上次打开的工作区路径。
+ *
+ * 所有默认值与非法值兜底均由 Rust 后端 `config_manager` 负责，
+ * 前端只使用 `load_app_config` 返回的完整配置，不再维护默认值副本。
  */
 export interface AppConfig {
   /** 上次打开的工作区绝对路径。 */
@@ -55,20 +58,9 @@ export interface AppConfig {
   rightWidth: number;
 }
 
-/** 主程序配置默认值，需与 Rust 后端默认值保持一致。 */
-export const DEFAULT_CONFIG: AppConfig = {
-  workspacePath: null,
-  theme: "system",
-  fontSize: 15,
-  editorMode: "live",
-  autoSave: true,
-  leftWidth: 240,
-  rightWidth: 220,
-};
-
 /**
  * 工作区配置（工作区根目录 `.sinote.toml`，与 Rust 后端 `WorkspaceConfig` 对应）。
- * 保存仅与该工作区相关的状态。
+ * 保存仅与该工作区相关的状态；默认值同样由 Rust 后端统一提供。
  */
 export interface WorkspaceConfig {
   /** 上次打开的笔记路径。 */
@@ -79,12 +71,15 @@ export interface WorkspaceConfig {
   readingProgress: Record<string, number>;
 }
 
-/** 工作区配置默认值。 */
-export const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfig = {
-  lastFile: null,
-  expandedDirs: [],
-  readingProgress: {},
-};
+/**
+ * 后端目录监听事件负载（对应 Rust `FsEventPayload`）。
+ * `treeChanged` 为 false 时表示只是文件内容修改，无需重新扫描整棵文件树。
+ */
+export interface FsEventPayload {
+  kind: string;
+  paths: string[];
+  treeChanged: boolean;
+}
 
 /** 大纲条目：由 Markdown 标题解析得到。 */
 export interface OutlineItem {
