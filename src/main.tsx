@@ -1,6 +1,7 @@
 // 前端入口：挂载 React 应用到 #root 节点。
 import React from "react";
 import ReactDOM from "react-dom/client";
+import "katex/dist/katex.min.css";
 import App from "./App";
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(

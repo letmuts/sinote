@@ -12,10 +12,10 @@
  * 组件对外暴露 `jumpToLine`、`toggleTaskAtLine` 和 `focus` 方法，供大纲点击、
  * 搜索跳转与预览区复选框回写调用；内容和光标位置变化通过回调同步给父组件。
  */
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Compartment, EditorState, Facet, StateField, type Range } from "@codemirror/state";
+import { Compartment, EditorState, StateField, type Range } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -36,15 +36,35 @@ import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import type { SyntaxNode } from "@lezer/common";
 import { tags } from "@lezer/highlight";
-import { Strikethrough, Table, TaskList } from "@lezer/markdown";
+import { Strikethrough, Subscript, Superscript, Table, TaskList } from "@lezer/markdown";
 import { parseFrontmatter, type FrontmatterInfo } from "../lib/frontmatter";
 import {
   imageErrorText,
   resolveImageSource,
-  type ImageContext,
   type ImageSourceResult,
 } from "../lib/images";
-import { renderMarkdownBlock, sanitizeHtml } from "../lib/markdown";
+import {
+  renderFootnoteDefinitionBlock,
+  renderFootnoteRefHtml,
+  renderInlineMathHtml,
+  renderMarkdownBlock,
+  renderWikiAnchorHtml,
+  sanitizeHtml,
+} from "../lib/markdown";
+import {
+  isSameRenderContext,
+  markdownActionsFacet,
+  markdownRenderContextFacet,
+  type MarkdownActions,
+  type MarkdownRenderContext,
+} from "../lib/markdown/context";
+import { cleanupMarkdownDom, enhanceMarkdownDom } from "../lib/markdown/dom";
+import {
+  collectCustomBlockRanges,
+  scanLiveLine,
+  type CustomBlockRange,
+} from "../lib/markdown/live";
+import { getTaskMarkerToggle } from "../lib/markdown/tasks";
 import {
   collectBlockImageRanges,
   collectHtmlBlockRanges,
@@ -78,6 +98,8 @@ interface EditorProps {
   workspace?: string | null;
   /** 当前笔记路径（用于解析相对图片路径与确定图片保存位置）。 */
   documentPath?: string | null;
+  /** 当前主题偏好，用于 Mermaid 块跟随主题渲染。 */
+  theme?: string;
   /** 编辑器首次挂载时定位到的行号（1 起始），用于模式切换后恢复浏览位置。 */
   initialLine?: number;
   onChange: (value: string) => void;
@@ -85,18 +107,13 @@ interface EditorProps {
   onCursorLine?: (line: number) => void;
   /** 图片相关操作失败时的提示回调。 */
   onImageError?: (message: string) => void;
+  /** 点击 Wiki 链接时打开或创建对应笔记。 */
+  onOpenWiki?: (page: string, heading?: string) => void;
 }
 
-/** 实时模式图片解析所需的上下文（通过 CodeMirror Facet 注入并支持动态更新）。 */
-const imageContextFacet = Facet.define<ImageContext, ImageContext>({
-  combine(values) {
-    return values.length > 0 ? values[values.length - 1] : {};
-  },
-});
-
-/** 比较两个图片上下文是否一致，决定是否需要重建装饰。 */
-function isSameImageContext(a: ImageContext, b: ImageContext): boolean {
-  return a.workspace === b.workspace && a.documentPath === b.documentPath;
+/** 将 CRLF / CR 统一为 LF（与 CodeMirror 内部文档换行表示一致）。 */
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
 }
 
 /** 计算文本中指定行号（1 起始）的行首字符偏移量，超出范围时取首/末行。 */
@@ -406,22 +423,7 @@ class BrWidget extends WidgetType {
   }
 }
 
-/** 绑定 HTML Widget 内链接点击：统一拦截并交给系统浏览器打开。 */
-function bindHtmlLinkClicks(root: HTMLElement) {
-  root.addEventListener("click", (event) => {
-    const target = event.target as HTMLElement | null;
-    const anchor = target?.closest?.("a");
-    if (!anchor) return;
-    const href = anchor.getAttribute("href");
-    if (!href) return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (href.startsWith("#")) return;
-    void openUrl(href).catch(() => undefined);
-  });
-}
-
-/** 行内 HTML 片段 Widget：显示经 DOMPurify 清洗后的渲染结果。 */
+/** 行内 HTML/扩展语法 Widget：显示共享渲染管线生成的节点，并接入统一 DOM 增强。 */
 class HtmlInlineWidget extends WidgetType {
   constructor(private readonly html: string) {
     super();
@@ -431,19 +433,27 @@ class HtmlInlineWidget extends WidgetType {
     return other instanceof HtmlInlineWidget && other.html === this.html;
   }
 
-  toDOM(): HTMLElement {
+  toDOM(view: EditorView): HTMLElement {
     const span = document.createElement("span");
     span.className = "cm-live-html-inline";
     span.innerHTML = this.html;
-    bindHtmlLinkClicks(span);
+    const context: MarkdownRenderContext = {
+      ...view.state.facet(markdownRenderContextFacet),
+      renderId: "live-inline",
+    };
+    enhanceMarkdownDom(span, context, view.state.facet(markdownActionsFacet));
     return span;
+  }
+
+  destroy(dom: HTMLElement): void {
+    cleanupMarkdownDom(dom);
   }
 }
 
 /**
- * 块级 HTML Widget：显示经 DOMPurify 清洗后的整块 HTML。
+ * 块级 HTML/渲染结果 Widget：显示共享渲染管线与清洗策略生成的整块 HTML，
+ * 并通过共享 DOM 增强层挂载公式、Mermaid 与交互事件。
  * 点击非交互区域（非 summary / 链接 / 表单控件）时跳转到源码起始行进行编辑。
- * 通过 blockClass/title 复用于表格等其他块级渲染结果。
  */
 class HtmlBlockWidget extends WidgetType {
   constructor(
@@ -451,6 +461,7 @@ class HtmlBlockWidget extends WidgetType {
     private readonly startLine: number,
     private readonly blockClass = "cm-live-html-block",
     private readonly title = "点击编辑 HTML 源码",
+    private readonly renderId?: string,
   ) {
     super();
   }
@@ -461,7 +472,8 @@ class HtmlBlockWidget extends WidgetType {
       other.html === this.html &&
       other.startLine === this.startLine &&
       other.blockClass === this.blockClass &&
-      other.title === this.title
+      other.title === this.title &&
+      other.renderId === this.renderId
     );
   }
 
@@ -474,7 +486,18 @@ class HtmlBlockWidget extends WidgetType {
     wrapper.className = `markdown-body ${this.blockClass}`;
     wrapper.innerHTML = this.html;
     wrapper.title = this.title;
-    bindHtmlLinkClicks(wrapper);
+    const baseActions = view.state.facet(markdownActionsFacet);
+    const actions: MarkdownActions = {
+      ...baseActions,
+      toggleTask: (line: number) => {
+        baseActions.toggleTask?.(line + this.startLine - 1);
+      },
+    };
+    const context: MarkdownRenderContext = {
+      ...view.state.facet(markdownRenderContextFacet),
+      renderId: this.renderId ?? `live-block-${this.startLine}`,
+    };
+    enhanceMarkdownDom(wrapper, context, actions);
     wrapper.addEventListener("mousedown", (event) => {
       const target = event.target as HTMLElement | null;
       // 允许 details 折叠、链接、按钮与表单控件保持正常交互。
@@ -486,6 +509,10 @@ class HtmlBlockWidget extends WidgetType {
       this.revealSource(view);
     });
     return wrapper;
+  }
+
+  destroy(dom: HTMLElement): void {
+    cleanupMarkdownDom(dom);
   }
 
   private revealSource(view: EditorView) {
@@ -616,19 +643,20 @@ function directChildren(node: SyntaxNode): SyntaxNode[] {
   return children;
 }
 
-// 按文档对象缓存块级结构范围（表格、HTML 块、独立成行图片、引用定义）：
+// 按文档对象缓存块级结构范围（表格、HTML 块、独立成行图片、自定义扩展块、引用定义）：
 // 光标移动时文档对象不变，可复用结果。
 interface BlockRanges {
   tables: TableRange[];
   htmlBlocks: HtmlBlockRange[];
   blockImages: BlockImageRange[];
+  customBlocks: CustomBlockRange[];
   imageDefinitions: Map<string, string>;
 }
 const blockRangesCache = new WeakMap<object, BlockRanges>();
 // 按文档对象缓存 Frontmatter 解析结果。
 const frontmatterCache = new WeakMap<object, FrontmatterInfo>();
-// 表格块 HTML 渲染缓存（相同源码与图片上下文不重复渲染/清洗）。
-const renderedTableCache = new Map<string, string>();
+// 块级渲染结果缓存（表格、容器、块级公式、Mermaid、脚注定义共用）。
+const renderedBlockCache = new Map<string, string>();
 
 /** 获取指定文档对象的 Frontmatter 解析结果（带缓存）。 */
 function getFrontmatter(doc: EditorState["doc"]): FrontmatterInfo {
@@ -640,13 +668,13 @@ function getFrontmatter(doc: EditorState["doc"]): FrontmatterInfo {
   return info;
 }
 
-/** 获取指定文档的表格、块级 HTML、独立图片与引用定义（带缓存）。 */
+/** 获取指定文档的表格、块级 HTML、独立图片、自定义扩展块与引用定义（带缓存）。 */
 function getBlockRanges(state: EditorState): BlockRanges {
   const cached = blockRangesCache.get(state.doc);
   if (cached) return cached;
   const frontmatter = getFrontmatter(state.doc);
-  const tables = collectTableRanges(state, frontmatter);
-  const htmlBlocks = collectHtmlBlockRanges(state, frontmatter);
+  const rawTables = collectTableRanges(state, frontmatter);
+  const rawHtmlBlocks = collectHtmlBlockRanges(state, frontmatter);
   const imageDefinitions = collectImageDefinitions(state);
 
   const excludedLines = new Set<number>();
@@ -655,33 +683,80 @@ function getBlockRanges(state: EditorState): BlockRanges {
       excludedLines.add(n);
     }
   }
-  for (const block of htmlBlocks) {
+  for (const block of rawHtmlBlocks) {
     for (let n = block.startLine; n <= block.endLine; n += 1) excludedLines.add(n);
   }
-  for (const table of tables) {
+  for (const table of rawTables) {
     for (let n = table.startLine; n <= table.endLine; n += 1) excludedLines.add(n);
   }
-  const blockImages = collectBlockImageRanges(
+  const rawBlockImages = collectBlockImageRanges(
     state,
     frontmatter,
     imageDefinitions,
     excludedLines,
   );
+  for (const image of rawBlockImages) {
+    for (let n = image.startLine; n <= image.endLine; n += 1) excludedLines.add(n);
+  }
 
-  const ranges: BlockRanges = { tables, htmlBlocks, blockImages, imageDefinitions };
+  // 自定义容器、Mermaid、块级公式、脚注定义由共享扫描器识别；
+  // 与 Lezer 已有表格/HTML/图片块冲突时以自定义块整体渲染为准。
+  const customBlocks = collectCustomBlockRanges(state.doc, frontmatter, excludedLines);
+  const overlapsCustom = (startLine: number, endLine: number) =>
+    customBlocks.some(
+      (block) => startLine <= block.endLine && endLine >= block.startLine,
+    );
+  const tables = rawTables.filter((table) => !overlapsCustom(table.startLine, table.endLine));
+  const htmlBlocks = rawHtmlBlocks.filter(
+    (block) => !overlapsCustom(block.startLine, block.endLine),
+  );
+  const blockImages = rawBlockImages.filter(
+    (image) => !overlapsCustom(image.startLine, image.endLine),
+  );
+
+  const ranges: BlockRanges = {
+    tables,
+    htmlBlocks,
+    blockImages,
+    customBlocks,
+    imageDefinitions,
+  };
   blockRangesCache.set(state.doc, ranges);
   return ranges;
 }
 
-/** 渲染表格块源码为清洗后的 HTML（带缓存）。 */
-function renderTableHtml(source: string, imageContext: ImageContext): string {
-  const cacheKey = `${imageContext.workspace ?? ""}\u0000${imageContext.documentPath ?? ""}\u0000${source}`;
-  const cached = renderedTableCache.get(cacheKey);
+/** 渲染块级源码为清洗后的 HTML（带缓存）。 */
+function renderBlockHtmlCached(
+  kind: string,
+  source: string,
+  renderContext: MarkdownRenderContext,
+  renderId: string,
+): string {
+  const cacheKey =
+    `${kind}\u0000${renderId}\u0000${renderContext.workspace ?? ""}\u0000` +
+    `${renderContext.documentPath ?? ""}\u0000${source}`;
+  const cached = renderedBlockCache.get(cacheKey);
   if (cached !== undefined) return cached;
-  const html = renderMarkdownBlock(source, imageContext);
-  if (renderedTableCache.size >= 200) renderedTableCache.clear();
-  renderedTableCache.set(cacheKey, html);
+  const context: MarkdownRenderContext = { ...renderContext, renderId };
+  const html =
+    kind === "footnote"
+      ? renderFootnoteDefinitionBlock(source, context)
+      : renderMarkdownBlock(source, context);
+  if (renderedBlockCache.size >= 300) renderedBlockCache.clear();
+  renderedBlockCache.set(cacheKey, html);
   return html;
+}
+
+function toggleTaskInView(view: EditorView, lineNumber: number): boolean {
+  const clamped = Math.max(1, Math.min(Math.floor(lineNumber), view.state.doc.lines));
+  const lineInfo = view.state.doc.line(clamped);
+  const toggle = getTaskMarkerToggle(lineInfo.text);
+  if (!toggle) return false;
+  const markerPos = lineInfo.from + toggle.index;
+  view.dispatch({
+    changes: { from: markerPos, to: markerPos + 1, insert: toggle.replacement },
+  });
+  return true;
 }
 
 /**
@@ -721,7 +796,6 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
     for (let n = 1; n <= last; n += 1) reservedLines.add(n);
   }
   const blocks = getBlockRanges(state);
-  const imageContext = state.facet(imageContextFacet);
   for (const block of blocks.htmlBlocks) {
     for (let n = block.startLine; n <= block.endLine; n += 1) reservedLines.add(n);
   }
@@ -731,12 +805,43 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
   for (const image of blocks.blockImages) {
     for (let n = image.startLine; n <= image.endLine; n += 1) reservedLines.add(n);
   }
+  for (const block of blocks.customBlocks) {
+    for (let n = block.startLine; n <= block.endLine; n += 1) reservedLines.add(n);
+  }
 
   const isOpenLine = (line: number) => visibleLines.has(line) && !reservedLines.has(line);
   const isActiveLine = (line: number) => activeLines.has(line);
   const lineOf = (pos: number) =>
     doc.lineAt(Math.max(0, Math.min(pos, doc.length))).number;
   const slice = (from: number, to: number) => state.sliceDoc(from, to);
+
+  // 预扫描可见且非光标行的扩展行内语法（Wiki、脚注引用、高亮、行内公式、标题属性）。
+  const liveInlineTokens = new Map<number, ReturnType<typeof scanLiveLine>>();
+  const liveInlineRanges: Array<[number, number]> = [];
+  for (const lineNumber of visibleLines) {
+    if (reservedLines.has(lineNumber) || activeLines.has(lineNumber)) continue;
+    const line = doc.line(lineNumber);
+    const tokens = scanLiveLine(line.text, line.from, lineNumber);
+    if (tokens.length === 0) continue;
+    liveInlineTokens.set(lineNumber, tokens);
+    for (const token of tokens) liveInlineRanges.push([token.from, token.to]);
+  }
+  const inlineSyntaxNodeNames = new Set([
+    "Emphasis",
+    "StrongEmphasis",
+    "Strikethrough",
+    "Subscript",
+    "Superscript",
+    "InlineCode",
+    "Link",
+    "Image",
+    "HTMLTag",
+    "Comment",
+    "ProcessingInstruction",
+  ]);
+  const isHandledInlineToken = (node: SyntaxNode) =>
+    inlineSyntaxNodeNames.has(node.name) &&
+    liveInlineRanges.some(([from, to]) => node.from < to && node.to > from);
 
   // 已由行内 HTML Widget 整体替换的范围（配对标签与子节点不再重复处理）。
   const handledHtmlRanges: Array<[number, number]> = [];
@@ -784,7 +889,7 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
   const tree = getMarkdownTree(state);
   forEachNodeInRanges(tree, view.visibleRanges, (node) => {
     const { name, from, to } = node;
-    if (isHandledHtml(node)) return false;
+    if (isHandledHtml(node) || isHandledInlineToken(node)) return false;
     const startLine = lineOf(from);
     const endLine = lineOf(Math.max(from, to - 1));
 
@@ -913,12 +1018,22 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
       return undefined;
     }
 
-    if (name === "StrongEmphasis" || name === "Emphasis" || name === "Strikethrough") {
+    if (
+      name === "StrongEmphasis" ||
+      name === "Emphasis" ||
+      name === "Strikethrough" ||
+      name === "Subscript" ||
+      name === "Superscript"
+    ) {
       const children = directChildren(node);
       if (name === "Strikethrough") {
         decorateDelimited("StrikethroughMark", "cm-live-strike", children);
       } else if (name === "StrongEmphasis") {
         decorateDelimited("EmphasisMark", "cm-live-bold", children);
+      } else if (name === "Subscript") {
+        decorateDelimited("SubscriptMark", "cm-live-sub", children);
+      } else if (name === "Superscript") {
+        decorateDelimited("SuperscriptMark", "cm-live-sup", children);
       } else {
         decorateDelimited("EmphasisMark", "cm-live-italic", children);
       }
@@ -950,7 +1065,7 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
       const descriptor = getImageDescriptor(state, node, blocks.imageDefinitions);
       const source: ImageSourceResult =
         descriptor.destination !== null
-          ? resolveImageSource(descriptor.destination, imageContext)
+          ? resolveImageSource(descriptor.destination, state.facet(markdownRenderContextFacet))
           : { status: "error", reason: "unresolved" };
       ranges.push(
         Decoration.replace({
@@ -1012,6 +1127,44 @@ function buildLiveDecorations(view: EditorView): DecorationSet {
     return undefined;
   });
 
+  // 应用预扫描得到的扩展行内语法装饰。
+  for (const tokens of liveInlineTokens.values()) {
+    for (const token of tokens) {
+      if (token.kind === "headingAttr") {
+        if (token.to > token.from) {
+          ranges.push(Decoration.replace({}).range(token.from, token.to));
+        }
+        continue;
+      }
+      if (token.kind === "mark") {
+        ranges.push(Decoration.replace({}).range(token.openFrom, token.openTo));
+        ranges.push(Decoration.replace({}).range(token.closeFrom, token.closeTo));
+        if (token.closeFrom > token.openTo) {
+          ranges.push(
+            Decoration.mark({ class: "cm-live-mark" }).range(token.openTo, token.closeFrom),
+          );
+        }
+        continue;
+      }
+      if (token.kind === "math") {
+        const widget = new HtmlInlineWidget(
+          renderInlineMathHtml(token.tex, token.displayMode),
+        );
+        ranges.push(Decoration.replace({ widget }).range(token.from, token.to));
+        continue;
+      }
+      if (token.kind === "wiki") {
+        const widget = new HtmlInlineWidget(renderWikiAnchorHtml(token.target));
+        ranges.push(Decoration.replace({ widget }).range(token.from, token.to));
+        continue;
+      }
+      if (token.kind === "footnoteRef") {
+        const widget = new HtmlInlineWidget(renderFootnoteRefHtml(token.label));
+        ranges.push(Decoration.replace({ widget }).range(token.from, token.to));
+      }
+    }
+  }
+
   // 排序后生成装饰集合，避免范围重叠导致的顺序问题。
   return Decoration.set(ranges, true);
 }
@@ -1042,7 +1195,11 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
   }
 
   const blocks = getBlockRanges(state);
-  const imageContext = state.facet(imageContextFacet);
+  const renderContext = state.facet(markdownRenderContextFacet);
+  const resolveContext = (renderId: string): MarkdownRenderContext => ({
+    ...renderContext,
+    renderId,
+  });
 
   for (const block of blocks.htmlBlocks) {
     const start = Math.min(block.startLine, doc.lines);
@@ -1064,6 +1221,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
       start,
       "cm-live-html-block",
       "点击编辑 HTML 源码",
+      `live-html-${start}`,
     );
     ranges.push(Decoration.replace({ widget, block: true }).range(blockFrom, blockTo));
   }
@@ -1078,7 +1236,12 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
     );
     if (active) continue;
 
-    const html = renderTableHtml(table.source, imageContext);
+    const html = renderBlockHtmlCached(
+      "table",
+      table.source,
+      resolveContext(`live-table-${start}`),
+      `live-table-${start}`,
+    );
     // 若渲染结果不是表格（极端情况下与预览端判定不一致），退回源码显示以保证可用。
     if (!/<table[\s>]/i.test(html)) continue;
     const widget = new HtmlBlockWidget(
@@ -1086,6 +1249,7 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
       start,
       "cm-live-table-block",
       "点击编辑表格源码",
+      `live-table-${start}`,
     );
     ranges.push(Decoration.replace({ widget, block: true }).range(blockFrom, blockTo));
   }
@@ -1101,9 +1265,46 @@ function buildBlockDecorations(state: EditorState): DecorationSet {
     if (active) continue;
     const source: ImageSourceResult =
       image.destination !== null
-        ? resolveImageSource(image.destination, imageContext)
+        ? resolveImageSource(image.destination, renderContext)
         : { status: "error", reason: "unresolved" };
     const widget = new ImageBlockWidget(image.alt, source, start);
+    ranges.push(Decoration.replace({ widget, block: true }).range(blockFrom, blockTo));
+  }
+
+  for (const block of blocks.customBlocks) {
+    const start = Math.min(block.startLine, doc.lines);
+    const end = Math.max(start, Math.min(block.endLine, doc.lines));
+    const blockFrom = doc.line(start).from;
+    const blockTo = doc.line(end).to;
+    const active = state.selection.ranges.some(
+      (range) => range.from <= blockTo && range.to >= blockFrom,
+    );
+    if (active) continue;
+
+    const renderId = `live-${block.kind}-${start}-${renderContext.theme ?? "system"}`;
+    const html = renderBlockHtmlCached(
+      block.kind,
+      block.source,
+      resolveContext(renderId),
+      renderId,
+    );
+    if (!html.trim()) continue;
+    if (block.kind === "mermaid" && !/mermaid-block/.test(html)) continue;
+    if (block.kind === "math" && !/md-math-block/.test(html)) continue;
+    if (block.kind === "container" && !/md-container/.test(html)) continue;
+    const titleMap: Record<CustomBlockRange["kind"], string> = {
+      mermaid: "点击编辑 Mermaid 源码",
+      math: "点击编辑公式源码",
+      container: "点击编辑容器源码",
+      footnote: "点击编辑脚注源码",
+    };
+    const widget = new HtmlBlockWidget(
+      html,
+      start,
+      `cm-live-custom-block cm-live-${block.kind}-block`,
+      titleMap[block.kind],
+      renderId,
+    );
     ranges.push(Decoration.replace({ widget, block: true }).range(blockFrom, blockTo));
   }
 
@@ -1116,9 +1317,9 @@ const liveBlockField = StateField.define<DecorationSet>({
     return buildBlockDecorations(state);
   },
   update(decorations, tr) {
-    const contextChanged = !isSameImageContext(
-      tr.startState.facet(imageContextFacet),
-      tr.state.facet(imageContextFacet),
+    const contextChanged = !isSameRenderContext(
+      tr.startState.facet(markdownRenderContextFacet),
+      tr.state.facet(markdownRenderContextFacet),
     );
     if (tr.docChanged || tr.selection || contextChanged) {
       return buildBlockDecorations(tr.state);
@@ -1138,9 +1339,9 @@ const livePreviewPlugin = ViewPlugin.fromClass(
     }
 
     update(update: ViewUpdate) {
-      const contextChanged = !isSameImageContext(
-        update.startState.facet(imageContextFacet),
-        update.state.facet(imageContextFacet),
+      const contextChanged = !isSameRenderContext(
+        update.startState.facet(markdownRenderContextFacet),
+        update.state.facet(markdownRenderContextFacet),
       );
       if (update.docChanged || update.selectionSet || update.viewportChanged || contextChanged) {
         this.decorations = buildLiveDecorations(update.view);
@@ -1273,7 +1474,7 @@ async function saveAndInsertImages(
   fallbackAlt: string,
   onError?: (message: string) => void,
 ) {
-  const context = view.state.facet(imageContextFacet);
+  const context = view.state.facet(markdownRenderContextFacet);
   if (!context.workspace || !context.documentPath) {
     onError?.("请先打开工作区与笔记后再插入图片");
     return;
@@ -1320,10 +1521,12 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     livePreview = false,
     workspace = null,
     documentPath = null,
+    theme,
     initialLine = 1,
     onChange,
     onCursorLine,
     onImageError,
+    onOpenWiki,
   },
   ref,
 ) {
@@ -1347,10 +1550,44 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const onChangeRef = useRef(onChange);
   const onCursorLineRef = useRef(onCursorLine);
   const onImageErrorRef = useRef(onImageError);
+  const onOpenWikiRef = useRef(onOpenWiki);
 
   onChangeRef.current = onChange;
   onCursorLineRef.current = onCursorLine;
   onImageErrorRef.current = onImageError;
+  onOpenWikiRef.current = onOpenWiki;
+
+  const actions = useMemo<MarkdownActions>(
+    () => ({
+      openWiki: (page, heading) => onOpenWikiRef.current?.(page, heading),
+      openUrl: (href) => {
+        void openUrl(href).catch((error) => {
+          console.error("打开链接失败", error);
+        });
+      },
+      toggleTask: (line) => {
+        const view = viewRef.current;
+        if (view) toggleTaskInView(view, line);
+      },
+      jumpToFootnote: (label) => {
+        const view = viewRef.current;
+        if (!view) return;
+        const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pattern = new RegExp(`^\\s*\\[\\^${escaped}\\]:`);
+        for (let n = 1; n <= view.state.doc.lines; n += 1) {
+          const line = view.state.doc.line(n);
+          if (!pattern.test(line.text)) continue;
+          view.dispatch({
+            selection: { anchor: line.from },
+            effects: EditorView.scrollIntoView(line.from, { y: "center" }),
+          });
+          view.focus();
+          return;
+        }
+      },
+    }),
+    [],
+  );
 
   // 首次挂载时创建 EditorView，卸载时销毁。
   useEffect(() => {
@@ -1358,9 +1595,11 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     if (!container) return;
 
     // 首次挂载时根据传入的 initialLine 将光标放到上次浏览行。
-    const startPos = lineStartOffset(value, initialLine);
+    // CodeMirror 内部会把 CRLF 规范化为 LF，因此起始偏移也按规范化文本计算。
+    const normalizedValue = normalizeLineEndings(value);
+    const startPos = lineStartOffset(normalizedValue, initialLine);
     const state = EditorState.create({
-      doc: value,
+      doc: normalizedValue,
       selection: { anchor: startPos },
       extensions: [
         lineNumbers(),
@@ -1373,13 +1612,14 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         // 传入语言描述列表，让围栏代码块按语言高亮；启用与预览对齐的 GFM 扩展。
         markdown({
           codeLanguages: languages,
-          extensions: [Table, TaskList, Strikethrough],
+          extensions: [Table, TaskList, Strikethrough, Subscript, Superscript],
         }),
         syntaxHighlighting(markdownHighlightStyle),
         editorTheme,
         imageContextCompartment.of(
-          imageContextFacet.of({ workspace, documentPath }),
+          markdownRenderContextFacet.of({ workspace, documentPath, theme }),
         ),
+        markdownActionsFacet.of(actions),
         liveCompartment.of(
           livePreview ? livePreviewExtension : sourceFrontmatterExtension,
         ),
@@ -1458,26 +1698,31 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     });
   }, [liveCompartment, livePreview]);
 
-  // 工作区或当前笔记变化时更新图片解析上下文，触发实时模式图片重新解析。
+  // 工作区或当前笔记变化时更新渲染上下文，触发实时模式图片/扩展重新解析。
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    const next = { workspace, documentPath };
-    if (isSameImageContext(view.state.facet(imageContextFacet), next)) return;
+    const next = { workspace, documentPath, theme };
+    if (isSameRenderContext(view.state.facet(markdownRenderContextFacet), next)) return;
     view.dispatch({
-      effects: imageContextCompartment.reconfigure(imageContextFacet.of(next)),
+      effects: imageContextCompartment.reconfigure(
+        markdownRenderContextFacet.of(next),
+      ),
     });
-  }, [imageContextCompartment, workspace, documentPath]);
+  }, [imageContextCompartment, workspace, documentPath, theme]);
 
   // 当父组件切换文件或从预览模式返回时，将新内容同步到编辑器。
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     const current = view.state.doc.toString();
-    if (current === value) return;
+    const normalizedValue = normalizeLineEndings(value);
+    // CRLF 文件被 CodeMirror 规范化后与原始 value 长度不同，但内容等价；
+    // 此时不能整篇替换文档，否则会把光标与滚动位置重置到文档开头。
+    if (current === normalizedValue) return;
     suppressRef.current = true;
     view.dispatch({
-      changes: { from: 0, to: current.length, insert: value },
+      changes: { from: 0, to: current.length, insert: normalizedValue },
       selection: { anchor: 0 },
       effects: EditorView.scrollIntoView(0, { y: "start" }),
     });
@@ -1520,16 +1765,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       toggleTaskAtLine(line: number): boolean {
         const view = viewRef.current;
         if (!view) return false;
-        const clamped = Math.max(1, Math.min(Math.floor(line), view.state.doc.lines));
-        const lineInfo = view.state.doc.line(clamped);
-        const match = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/.exec(lineInfo.text);
-        if (!match) return false;
-        const markerPos = lineInfo.from + match[1].length;
-        const nextChar = match[2].toLowerCase() === "x" ? " " : "x";
-        view.dispatch({
-          changes: { from: markerPos, to: markerPos + 1, insert: nextChar },
-        });
-        return true;
+        return toggleTaskInView(view, line);
       },
       focus() {
         viewRef.current?.focus();

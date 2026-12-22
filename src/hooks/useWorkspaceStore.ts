@@ -26,6 +26,7 @@ import type { EditorHandle } from "../components/Editor";
 import type { DialogState } from "../components/Dialog";
 import { formatError } from "../lib/errors";
 import { extractOutline, renderMarkdown } from "../lib/markdown";
+import { toggleTaskInContent } from "../lib/markdown/tasks";
 import {
   dirname,
   isSameOrInside,
@@ -45,6 +46,33 @@ import type {
 } from "../types";
 
 type ShowToast = (message: string, kind?: "error" | "info") => void;
+
+/** 深度优先收集工作区文件树中的全部文件节点。 */
+function collectTreeFiles(nodes: TreeNode[], out: TreeNode[] = []): TreeNode[] {
+  for (const node of nodes) {
+    if (node.isDir) collectTreeFiles(node.children, out);
+    else out.push(node);
+  }
+  return out;
+}
+
+/** 在 Markdown 文本中查找匹配标题文本的行号（1 起始），未找到返回 null。 */
+function findHeadingLine(text: string, heading: string): number | null {
+  const needle = heading.trim().toLowerCase();
+  if (!needle) return null;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^\s{0,3}#{1,6}\s+(.*?)\s*$/.exec(lines[i]);
+    if (!match) continue;
+    const title = match[1]
+      .replace(/\s*\{[^{}]*\}\s*$/, "")
+      .replace(/[*_`~=]/g, "")
+      .trim()
+      .toLowerCase();
+    if (title === needle || title.includes(needle)) return i + 1;
+  }
+  return null;
+}
 
 interface UseWorkspaceStoreOptions {
   /** 主程序配置（加载完成前为 null）。 */
@@ -105,6 +133,7 @@ export function useWorkspaceStore({
   const editorRef = useRef<EditorHandle | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
   const outlineRef = useRef<OutlineItem[]>([]);
+  const treeRef = useRef<TreeNode[]>([]);
 
   /** 当前文档光标/浏览位置（1 起始行号）。 */
   const currentLineRef = useRef(1);
@@ -116,6 +145,8 @@ export function useWorkspaceStore({
   const externalPromptPathRef = useRef<string | null>(null);
   /** 打开文件请求序号，避免快速切换文件时旧结果覆盖新文件。 */
   const openSeqRef = useRef(0);
+  /** 上一次生效的编辑模式，用于在模式切换时恢复预览滚动位置。 */
+  const lastEditorModeRef = useRef<string | null>(null);
 
   // 注意：上述 ref 作为异步回调与事件监听的即时数据源，均在与对应 state
   // 同步更新的业务逻辑中显式写入（state updater 内不写 ref，渲染阶段也不覆盖 ref），
@@ -132,10 +163,20 @@ export function useWorkspaceStore({
   const outline = useMemo(() => extractOutline(content), [content]);
   outlineRef.current = outline;
   const previewHtml = useMemo(
-    () => renderMarkdown(content, { workspace, documentPath: currentPath }),
-    [content, workspace, currentPath],
+    () =>
+      renderMarkdown(content, {
+        workspace,
+        documentPath: currentPath,
+        renderId: "preview",
+        theme: config?.theme,
+      }),
+    [content, workspace, currentPath, config?.theme],
   );
   const wordCount = useMemo(() => countWords(content), [content]);
+
+  useEffect(() => {
+    treeRef.current = tree;
+  }, [tree]);
 
   // ---------- 配置与进度写回 ----------
 
@@ -742,9 +783,130 @@ export function useWorkspaceStore({
   );
 
   /**
-   * 拦截预览区交互：
-   * - 任务列表复选框：回写源码对应行的 `[ ]` ↔ `[x]`；
-   * - 链接：页内锚点滚动，外部链接交给系统浏览器打开。
+   * 编辑模式切换时恢复阅读位置：
+   * - 进入预览/分栏：等待预览容器挂载后滚动到当前行；
+   * - 从预览返回编辑/实时：等待编辑器挂载后定位到当前行。
+   */
+  useEffect(() => {
+    const mode = config?.editorMode;
+    if (!mode) return;
+    const prevMode = lastEditorModeRef.current;
+    lastEditorModeRef.current = mode;
+    if (prevMode === null || prevMode === mode) return undefined;
+
+    const wasPreview = prevMode === "preview" || prevMode === "split";
+    const isPreview = mode === "preview" || mode === "split";
+    if (wasPreview === isPreview) return undefined;
+
+    const line = Math.max(1, currentLineRef.current);
+    const path = currentPathRef.current;
+    suppressProgressRef.current = true;
+
+    const timer = window.setTimeout(() => {
+      if (path && currentPathRef.current === path) {
+        if (isPreview) {
+          const container = previewRef.current;
+          if (container) {
+            if (line > 1) scrollPreviewToLine(line);
+            else container.scrollTo({ top: 0 });
+          }
+        } else if (line > 1) {
+          editorRef.current?.jumpToLine(line);
+        }
+        saveProgress(path, line);
+      }
+      suppressProgressRef.current = false;
+    }, 80);
+
+    return () => {
+      window.clearTimeout(timer);
+      suppressProgressRef.current = false;
+    };
+  }, [config?.editorMode, saveProgress, scrollPreviewToLine]);
+
+  /**
+   * 切换指定行任务复选框：
+   * 实时/分栏模式下优先走编辑器事务保留撤销栈；纯预览模式直接修改内容状态。
+   */
+  const handleToggleTask = useCallback((line: number) => {
+    if (editorRef.current?.toggleTaskAtLine(line)) return;
+    const next = toggleTaskInContent(contentRef.current, line);
+    if (next === null) return;
+    contentRef.current = next;
+    setContent(next);
+  }, []);
+
+  /** 打开 Wiki 链接对应笔记；目标不存在时询问是否在当前目录创建。 */
+  const handleOpenWiki = useCallback(
+    async (page: string, heading?: string) => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      const target = page.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!target) {
+        showToast("Wiki 链接目标为空", "error");
+        return;
+      }
+      const withExt = target.toLowerCase().endsWith(".md") ? target : `${target}.md`;
+      const normalized = withExt.toLowerCase();
+      const files = collectTreeFiles(treeRef.current);
+      const exact = files.find((file) => file.relPath.toLowerCase() === normalized);
+      const baseName = withExt.split("/").pop() ?? withExt;
+      const byName = files.filter(
+        (file) => file.name.toLowerCase() === baseName.toLowerCase(),
+      );
+      const suffix = files.find((file) =>
+        file.relPath.toLowerCase().endsWith(`/${normalized}`),
+      );
+      const found = exact ?? byName[0] ?? suffix;
+      if (!found) {
+        if (target.includes("/")) {
+          showToast(`未找到笔记：${target}`, "error");
+          return;
+        }
+        const createName = target.replace(/\.md$/i, "");
+        setDialogState({
+          kind: "confirm",
+          title: "创建笔记",
+          message: `未找到笔记“${target}”，是否在当前目录创建并打开？`,
+          confirmText: "创建",
+          onConfirm: async () => {
+            const activeWs = workspaceRef.current;
+            if (!activeWs) throw new Error("尚未选择工作区");
+            const parent = currentPathRef.current
+              ? dirname(currentPathRef.current)
+              : activeWs;
+            const newPath = await invoke<string>("create_note", {
+              workspace: activeWs,
+              parentDir: parent,
+              name: createName,
+            });
+            await refreshTree();
+            expandAncestors(newPath, activeWs);
+            await openFile(newPath);
+          },
+        });
+        return;
+      }
+      let line: number | null = null;
+      if (heading) {
+        try {
+          const text = await invoke<string>("read_file", {
+            workspace: ws,
+            path: found.path,
+          });
+          line = findHeadingLine(text, heading);
+        } catch {
+          line = null;
+        }
+      }
+      await openFile(found.path, line);
+    },
+    [expandAncestors, openFile, refreshTree, setDialogState, showToast],
+  );
+
+  /**
+   * 兼容保留：预览区交互现在由共享 enhanceMarkdownDom 事件委托处理，
+   * 此函数仅作为旧调用方的兜底入口。
    */
   const handlePreviewClick = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -752,26 +914,16 @@ export function useWorkspaceStore({
       const checkbox = target.closest<HTMLInputElement>("input.task-list-checkbox");
       if (checkbox) {
         const line = Number(checkbox.getAttribute("data-line"));
-        if (Number.isFinite(line) && line > 0) {
-          // 优先通过编辑器命令修改，保持撤销栈与选区状态；预览独立显示时直接改内容。
-          if (!editorRef.current?.toggleTaskAtLine(line)) {
-            const lines = contentRef.current.split("\n");
-            const index = line - 1;
-            if (index >= 0 && index < lines.length) {
-              const match = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/.exec(lines[index]);
-              if (match) {
-                const nextChar = match[2].toLowerCase() === "x" ? " " : "x";
-                lines[index] =
-                  lines[index].slice(0, match[1].length) +
-                  nextChar +
-                  lines[index].slice(match[1].length + 1);
-                const next = lines.join("\n");
-                contentRef.current = next;
-                setContent(next);
-              }
-            }
-          }
-        }
+        if (Number.isFinite(line) && line > 0) handleToggleTask(line);
+        return;
+      }
+      const wiki = target.closest<HTMLAnchorElement>("a.wiki-link");
+      if (wiki) {
+        event.preventDefault();
+        void handleOpenWiki(
+          wiki.dataset.wikiTarget ?? "",
+          wiki.dataset.wikiHeading || undefined,
+        );
         return;
       }
       const anchor = target.closest("a");
@@ -787,7 +939,7 @@ export function useWorkspaceStore({
       }
       openUrl(href).catch((err) => showToast(`无法打开链接：${formatError(err)}`));
     },
-    [showToast],
+    [handleOpenWiki, handleToggleTask, showToast],
   );
 
   // ---------- 文件操作对话框 ----------
@@ -1021,6 +1173,8 @@ export function useWorkspaceStore({
     handlePreviewScroll,
     handleOutlineSelect,
     handlePreviewClick,
+    handleToggleTask,
+    handleOpenWiki,
     // 文件操作
     getActiveDirectory,
     promptNewNote,

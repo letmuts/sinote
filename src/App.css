@@ -2111,3 +2111,225 @@ button:focus-visible {
 :root[data-theme="dark"] .toast-error {
   color: #fda29b;
 }
+
+/* ---------------- Markdown 扩展语法（预览与实时模式共用） ---------------- */
+
+.markdown-body sub,
+.cm-live-sub {
+  vertical-align: sub;
+  font-size: 0.75em;
+}
+
+.markdown-body sup,
+.cm-live-sup {
+  vertical-align: super;
+  font-size: 0.75em;
+}
+
+.markdown-body mark,
+.cm-live-mark {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgba(250, 204, 21, 0.35);
+  color: inherit;
+}
+
+.cm-live-mark {
+  padding: 0 2px;
+}
+
+/* Wiki 链接 */
+.markdown-body .wiki-link,
+.cm-live-html-inline .wiki-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.markdown-body .wiki-link:hover {
+  text-decoration-style: solid;
+}
+
+/* 脚注 */
+.markdown-body .footnote-ref {
+  font-size: 0.75em;
+  vertical-align: super;
+  line-height: 0;
+}
+
+.markdown-body .footnotes {
+  margin-top: 2em;
+  padding-top: 0.5em;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.9em;
+}
+
+.markdown-body .footnotes-list {
+  padding-left: 1.6em;
+}
+
+.markdown-body .footnote-item {
+  margin: 0.4em 0;
+}
+
+.markdown-body .footnote-backref {
+  margin-left: 0.3em;
+  text-decoration: none;
+}
+
+.cm-live-html-inline .footnote-ref a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+/* 自定义容器 */
+.markdown-body .md-container {
+  margin: 1em 0;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 8px;
+  background: var(--sidebar-bg);
+  overflow: hidden;
+}
+
+.markdown-body .md-container-title {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-weight: 600;
+  cursor: default;
+}
+
+.markdown-body .md-container-body {
+  padding: 2px 14px 8px;
+}
+
+.markdown-body .md-container-body > :first-child {
+  margin-top: 0.5em;
+}
+
+.markdown-body .md-container-body > :last-child {
+  margin-bottom: 0.5em;
+}
+
+.markdown-body .md-container-note { border-left-color: var(--accent); }
+.markdown-body .md-container-tip { border-left-color: #12b76a; }
+.markdown-body .md-container-info { border-left-color: #0ba5ec; }
+.markdown-body .md-container-warning { border-left-color: #f79009; }
+.markdown-body .md-container-danger { border-left-color: #f04438; }
+.markdown-body .md-container-quote { border-left-color: #667085; }
+.markdown-body .md-container-example { border-left-color: #7a5af8; }
+.markdown-body .md-container-details { border-left-color: var(--border-strong); }
+.markdown-body .md-container-details > summary { cursor: pointer; }
+
+/* KaTeX 公式 */
+.markdown-body .md-math-inline {
+  display: inline-block;
+  margin: 0 1px;
+}
+
+.markdown-body .md-math-block {
+  display: block;
+  margin: 0.9em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+
+.markdown-body .md-math-error {
+  color: #d92d20;
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+.markdown-body .katex-display {
+  margin: 0;
+}
+
+/* Mermaid 图表 */
+.markdown-body .mermaid-block {
+  margin: 1em 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-bg);
+  overflow-x: auto;
+  text-align: center;
+}
+
+.markdown-body .mermaid-block svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.markdown-body .mermaid-source {
+  margin: 0;
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+.markdown-body .mermaid-error {
+  border-color: rgba(240, 68, 56, 0.45);
+  text-align: left;
+}
+
+.markdown-body .mermaid-error-title {
+  color: #d92d20;
+  font-weight: 600;
+}
+
+.markdown-body .mermaid-error-message {
+  margin: 4px 0 8px;
+  color: var(--text-muted);
+  font-size: 0.9em;
+}
+
+/* 实时模式脚注定义与自定义块 */
+.markdown-body .footnote-definition {
+  margin: 0.8em 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--border-strong);
+  background: var(--sidebar-bg);
+  border-radius: 0 6px 6px 0;
+}
+
+.markdown-body .footnote-definition-label {
+  color: var(--accent);
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+.markdown-body .footnote-definition-body > :first-child {
+  margin-top: 0.3em;
+}
+
+.markdown-body .footnote-definition-body > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body.cm-live-custom-block {
+  margin: 8px 0;
+  cursor: text;
+}
+
+.markdown-body.cm-live-custom-block > :first-child {
+  margin-top: 0;
+}
+
+.markdown-body.cm-live-custom-block > :last-child {
+  margin-bottom: 0;
+}
+
+/* 标题属性隐藏后，实时标题行仍保持行号与光标可见 */
+.cm-live-html-inline .md-math-inline {
+  display: inline-block;
+}
+
+.cm-live-html-inline .md-math-block {
+  display: inline-block;
+  text-align: left;
+}

@@ -35,6 +35,12 @@ npm install -g pnpm
 ```bash
 pnpm tauri build
 ```
+## 特性
+- 支持阅读进度保存
+- 标题目录
+- 三种模式：源码模式、双栏、实时编辑模式
+- 
+
 
 ## 快捷键
 
@@ -47,6 +53,7 @@ pnpm tauri build
 
 ## 开发计划
 见[version.md](doc/version.md)
+
 
 ## License
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)

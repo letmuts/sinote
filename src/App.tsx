@@ -14,14 +14,17 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
 import { Dialog } from "./components/Dialog";
 import { Editor } from "./components/Editor";
 import { EditorHeader } from "./components/EditorHeader";
+import { MarkdownPreview } from "./components/MarkdownPreview";
 import { FileTree } from "./components/FileTree";
 import { FileIcon, FolderPlusIcon, PlusIcon, RefreshIcon } from "./components/Icons";
 import { Outline } from "./components/Outline";
@@ -36,6 +39,7 @@ import { useToast } from "./hooks/useToast";
 import { useWorkspaceEvents } from "./hooks/useWorkspaceEvents";
 import { useWorkspaceStore } from "./hooks/useWorkspaceStore";
 import { basename, relativeDisplay } from "./lib/path";
+import type { MarkdownActions, MarkdownRenderContext } from "./lib/markdown/context";
 import { applySearchHighlight } from "./lib/searchHighlight";
 import type { SearchHit, TreeNode } from "./types";
 
@@ -77,13 +81,36 @@ export default function App() {
     handleCursorLine,
     handlePreviewScroll,
     handleOutlineSelect,
-    handlePreviewClick,
+    handleToggleTask,
+    handleOpenWiki,
     getActiveDirectory,
     promptNewNote,
     promptNewFolder,
     promptRename,
     promptDelete,
   } = useWorkspaceStore({ config, configLoaded, configRef, updateConfig, showToast });
+
+  const markdownActions = useMemo<MarkdownActions>(
+    () => ({
+      toggleTask: handleToggleTask,
+      openWiki: (page, heading) => {
+        void handleOpenWiki(page, heading);
+      },
+      openUrl: (href) => {
+        void openUrl(href).catch((err) => showToast(`无法打开链接：${String(err)}`));
+      },
+    }),
+    [handleOpenWiki, handleToggleTask, showToast],
+  );
+  const markdownContext = useMemo<MarkdownRenderContext>(
+    () => ({
+      workspace,
+      documentPath: currentPath,
+      renderId: "preview",
+      theme: config?.theme,
+    }),
+    [workspace, currentPath, config?.theme],
+  );
 
   // 点击搜索结果：打开对应文件并跳转到命中行；正文命中时在编辑器中选中命中文本。
   const handleSelectHit = useCallback(
@@ -357,10 +384,14 @@ export default function App() {
                       livePreview={config.editorMode === "live"}
                       workspace={workspace}
                       documentPath={currentPath}
+                      theme={config.theme}
                       initialLine={workspaceConfig?.readingProgress[currentPath] ?? 1}
                       onChange={handleContentChange}
                       onCursorLine={handleCursorLine}
                       onImageError={(message) => showToast(message, "error")}
+                      onOpenWiki={(page, heading) => {
+                        void handleOpenWiki(page, heading);
+                      }}
                     />
                   </div>
                 )}
@@ -372,10 +403,11 @@ export default function App() {
                     onScroll={handlePreviewScroll}
                   >
                     {content.trim() ? (
-                      <article
+                      <MarkdownPreview
                         className="markdown-body"
-                        onClick={handlePreviewClick}
-                        dangerouslySetInnerHTML={{ __html: previewHtml }}
+                        html={previewHtml}
+                        context={markdownContext}
+                        actions={markdownActions}
                       />
                     ) : (
                       <div className="preview-placeholder">空白笔记</div>
