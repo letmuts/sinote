@@ -3,7 +3,7 @@
 <p align="center">思念，思考，思记。</p>
 
 <p align="center">
-  Sinote是一款开源的轻量Markdown笔记软件，基于 Tauri 2 + React + TypeScript 构建。
+  Sinote是一款开源的轻量Markdown笔记软件，基于Rust Tauri 2 + React + TypeScript 构建。
 </p>
 
 <p align="center">

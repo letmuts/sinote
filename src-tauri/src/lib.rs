@@ -7,14 +7,20 @@
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use tauri::Emitter;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
 /// 单次搜索最多返回的结果数量，避免大工作区一次返回过多数据。
 const MAX_SEARCH_HITS: usize = 200;
+/// 每个文件最多返回的搜索结果数量（包含文件名命中与正文命中）。
+const MAX_HITS_PER_FILE: usize = 10;
+/// 单个 Markdown 文件允许缓存的搜索大小上限（5MB）。
+const MAX_SEARCHABLE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 mod config_manager;
 
@@ -42,6 +48,134 @@ struct FsEventPayload {
 #[derive(Default)]
 struct WorkspaceWatcherState {
     watcher: Mutex<Option<RecommendedWatcher>>,
+}
+
+/// 搜索状态：最新请求取消令牌 + 文件条目缓存。
+#[derive(Clone, Default)]
+struct SearchState {
+    /// 最新一次搜索请求的 ID；旧请求在遍历文件/行时会检查并提前结束。
+    latest_request_id: Arc<AtomicU64>,
+    /// 工作区 Markdown 文件条目缓存（按文件缓存行内容，随目录监听事件增量更新）。
+    cache: Arc<Mutex<SearchCache>>,
+}
+
+/// 工作区搜索用的文件条目缓存（非倒排索引，仅避免每次搜索都重新读盘）。
+#[derive(Default)]
+struct SearchCache {
+    workspace_key: Option<String>,
+    initialized: bool,
+    entries: HashMap<String, Arc<CachedMarkdownFile>>,
+}
+
+/// 单个 Markdown 文件的缓存条目。
+struct CachedMarkdownFile {
+    path: String,
+    rel_path: String,
+    lines: Vec<String>,
+    lower_lines: Vec<String>,
+}
+
+/// 统一路径键：Windows 下忽略大小写/分隔符与 `\\?\` 前缀，避免事件路径与扫描路径不匹配。
+fn path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    #[cfg(windows)]
+    {
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_string()
+    }
+}
+
+impl SearchCache {
+    fn reset(&mut self, workspace: &str) {
+        self.workspace_key = Some(path_key(Path::new(workspace)));
+        self.initialized = false;
+        self.entries.clear();
+    }
+
+    /// 读取/更新一个 Markdown 文件条目；超过大小限制或无法解码时移除旧条目。
+    fn upsert_file(&mut self, file: &Path, root: &Path) {
+        let key = path_key(file);
+        let metadata = match fs::metadata(file) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                self.entries.remove(&key);
+                return;
+            }
+        };
+        if metadata.len() > MAX_SEARCHABLE_FILE_BYTES {
+            self.entries.remove(&key);
+            return;
+        }
+        let Ok(content) = fs::read_to_string(file) else {
+            self.entries.remove(&key);
+            return;
+        };
+        let lines: Vec<String> = content.lines().map(|line| line.to_string()).collect();
+        let lower_lines: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+        let path_str = file.to_string_lossy().to_string();
+        let rel_path = file
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path_str.clone());
+        self.entries.insert(
+            key,
+            Arc::new(CachedMarkdownFile {
+                path: path_str,
+                rel_path,
+                lines,
+                lower_lines,
+            }),
+        );
+    }
+
+    fn remove_path_or_tree(&mut self, path: &Path) {
+        let key = path_key(path);
+        self.entries.remove(&key);
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = if key.ends_with(sep) {
+            key
+        } else {
+            format!("{key}{sep}")
+        };
+        self.entries
+            .retain(|entry_key, _| !entry_key.starts_with(&prefix));
+    }
+}
+
+/// 根据目录监听事件增量更新搜索缓存中的对应文件条目。
+fn update_search_cache_entries(
+    cache_state: &Arc<Mutex<SearchCache>>,
+    root: &Path,
+    paths: &[String],
+) {
+    let Ok(mut cache) = cache_state.lock() else {
+        return;
+    };
+    if !cache.initialized || cache.workspace_key.as_deref() != Some(path_key(root).as_str()) {
+        // 尚未完成首次加载时，下一次搜索会一次性重建；此处无需处理。
+        return;
+    }
+    for raw in paths {
+        let path = Path::new(raw);
+        if path.is_dir() {
+            let mut files = Vec::new();
+            collect_markdown_files(path, root, &mut files);
+            for file in files {
+                cache.upsert_file(&file, root);
+            }
+        } else if path.is_file() {
+            if has_md_extension(path) {
+                cache.upsert_file(path, root);
+            }
+        } else {
+            // 删除或重命名后的旧路径：清理对应条目与目录下所有条目。
+            cache.remove_path_or_tree(path);
+        }
+    }
 }
 
 /// 判断目录名称是否属于工作区中需要忽略的目录：隐藏目录、`node_modules` 与 `target`。
@@ -114,6 +248,14 @@ fn watch_workspace(
     workspace: String,
 ) -> Result<(), String> {
     canonical_workspace(&workspace)?;
+    allow_workspace_assets(&app, &workspace);
+    // 切换工作区时重置搜索缓存（首次搜索时按需加载，之后由监听事件增量更新）。
+    {
+        let search_state = app.state::<SearchState>();
+        if let Ok(mut cache) = search_state.cache.lock() {
+            cache.reset(&workspace);
+        }
+    }
     let root = PathBuf::from(&workspace);
     let callback_root = root.clone();
     let app_handle = app.clone();
@@ -136,6 +278,9 @@ fn watch_workspace(
             if paths.is_empty() {
                 return;
             }
+            // 增量更新搜索缓存中的对应文件条目。
+            let search_state = app_handle.state::<SearchState>();
+            update_search_cache_entries(&search_state.cache, &callback_root, &paths);
             // 细化事件语义：只有新建、删除、重命名（以及语义不明确的修改/未知事件）
             // 会改变文件树结构；普通内容修改不需要前端重扫整棵文件树。
             let (kind, tree_changed) = classify_event(event.kind);
@@ -502,9 +647,21 @@ fn scan_workspace_impl(workspace: &str) -> Result<Vec<TreeNode>, String> {
     Ok(scan_dir(root, root))
 }
 
+/// 将当前工作区目录加入 Tauri asset 协议访问白名单（递归子目录），
+/// 供前端通过 `convertFileSrc` 加载工作区内的本地图片。
+fn allow_workspace_assets(app: &tauri::AppHandle, workspace: &str) {
+    if let Ok(root) = canonical_workspace(workspace) {
+        let _ = app.asset_protocol_scope().allow_directory(&root, true);
+    }
+}
+
 /// 前端可调用的命令：获取工作区文件树。
 #[tauri::command]
-async fn scan_workspace(workspace: String) -> Result<Vec<TreeNode>, String> {
+async fn scan_workspace(
+    app: tauri::AppHandle,
+    workspace: String,
+) -> Result<Vec<TreeNode>, String> {
+    allow_workspace_assets(&app, &workspace);
     scan_workspace_impl(&workspace)
 }
 
@@ -533,6 +690,70 @@ fn write_file(workspace: String, path: String, content: String) -> Result<(), St
         }
     }
     fs::write(target, content).map_err(|e| format!("无法保存文件：{e}"))
+}
+
+/// 粘贴/拖拽图片保存结果：绝对路径与可直接插入 Markdown 的相对路径。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedImage {
+    path: String,
+    markdown_path: String,
+}
+
+/// 前端可调用的命令：将粘贴/拖拽的图片字节保存到当前笔记所在目录的 `assets/` 下，
+/// 并返回插入 Markdown 使用的相对路径（`assets/<uuid>.<ext>`）。
+#[tauri::command]
+fn save_image(
+    workspace: String,
+    document_path: String,
+    extension: String,
+    bytes: Vec<u8>,
+) -> Result<SavedImage, String> {
+    let ws = canonical_workspace(&workspace)?;
+    let doc_path = PathBuf::from(&document_path);
+    let doc_canonical = if doc_path.exists() {
+        fs::canonicalize(&doc_path).map_err(|e| format!("无法解析笔记路径：{e}"))?
+    } else {
+        let parent = doc_path
+            .parent()
+            .ok_or_else(|| "无效的笔记路径".to_string())?;
+        let name = doc_path
+            .file_name()
+            .ok_or_else(|| "无效的笔记路径".to_string())?;
+        fs::canonicalize(parent)
+            .map_err(|e| format!("笔记所在目录不存在：{e}"))?
+            .join(name)
+    };
+    if !doc_canonical.starts_with(&ws) {
+        return Err("禁止访问工作区之外的路径".to_string());
+    }
+    let ext = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") {
+        return Err("不支持的图片格式".to_string());
+    }
+    if bytes.is_empty() {
+        return Err("图片内容为空".to_string());
+    }
+    let note_dir = doc_canonical
+        .parent()
+        .ok_or_else(|| "无法定位笔记所在目录".to_string())?;
+    let assets_dir = note_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("无法创建图片目录：{e}"))?;
+    let assets_canonical =
+        fs::canonicalize(&assets_dir).map_err(|e| format!("无法访问图片目录：{e}"))?;
+    if !assets_canonical.starts_with(&ws) {
+        return Err("禁止写入工作区之外的路径".to_string());
+    }
+    let file_name = format!("{}.{}", Uuid::new_v4(), ext);
+    let target = assets_canonical.join(&file_name);
+    fs::write(&target, bytes).map_err(|e| format!("无法保存图片：{e}"))?;
+    Ok(SavedImage {
+        path: target.to_string_lossy().to_string(),
+        markdown_path: format!("assets/{file_name}"),
+    })
 }
 
 /// 前端可调用的命令：在指定目录下新建 Markdown 笔记，返回新文件路径。
@@ -654,57 +875,95 @@ fn make_snippet(line: &str) -> String {
 /// 工作区搜索的内部实现。
 ///
 /// 依次匹配相对路径（文件名）与正文内容，忽略大小写；
-/// 每个文件最多返回 5 条正文命中，整体最多返回 `MAX_SEARCH_HITS` 条。
-fn search_workspace_impl(workspace: &str, query: &str) -> Result<Vec<SearchHit>, String> {
+/// 每个文件最多返回 `MAX_HITS_PER_FILE` 条命中，整体最多返回 `MAX_SEARCH_HITS` 条。
+/// 文件内容来自 SearchState 缓存（首次搜索加载，目录监听事件增量更新），
+/// 超过 5MB 的 Markdown 文件不参与搜索。
+fn search_workspace_impl(
+    workspace: &str,
+    query: &str,
+    state: &SearchState,
+    request_id: u64,
+) -> Result<Vec<SearchHit>, String> {
     canonical_workspace(workspace)?;
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Ok(Vec::new());
     }
+    let cancelled =
+        || state.latest_request_id.load(Ordering::Relaxed) != request_id;
+    if cancelled() {
+        return Ok(Vec::new());
+    }
+
     let root = Path::new(workspace);
-    let mut files = Vec::new();
-    collect_markdown_files(root, root, &mut files);
-    files.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    let ws_key = path_key(Path::new(workspace));
+    let entries: Vec<Arc<CachedMarkdownFile>> = {
+        let mut cache = state
+            .cache
+            .lock()
+            .map_err(|_| "搜索缓存不可用".to_string())?;
+        if cache.workspace_key.as_deref() != Some(ws_key.as_str()) || !cache.initialized {
+            cache.reset(workspace);
+            let mut files = Vec::new();
+            collect_markdown_files(root, root, &mut files);
+            files.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+            for file in files {
+                if cancelled() {
+                    // 构建缓存期间被新请求取代：保持未初始化状态，交给下一次搜索重建。
+                    return Ok(Vec::new());
+                }
+                cache.upsert_file(&file, root);
+            }
+            cache.initialized = true;
+        }
+        let mut entries: Vec<Arc<CachedMarkdownFile>> =
+            cache.entries.values().cloned().collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries
+    };
 
     let mut hits: Vec<SearchHit> = Vec::new();
-    for file in files {
+    'files: for entry in entries {
         if hits.len() >= MAX_SEARCH_HITS {
             break;
         }
-        let path_str = file.to_string_lossy().to_string();
-        let rel_path = file
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| path_str.clone());
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        let mut file_hits = 0usize;
         // 文件名或相对路径命中。
-        if rel_path.to_lowercase().contains(&needle) {
+        if entry.rel_path.to_lowercase().contains(&needle) {
             hits.push(SearchHit {
-                path: path_str.clone(),
-                rel_path: rel_path.clone(),
+                path: entry.path.clone(),
+                rel_path: entry.rel_path.clone(),
                 line: None,
-                snippet: rel_path.clone(),
+                snippet: entry.rel_path.clone(),
                 kind: "file".to_string(),
             });
+            file_hits += 1;
         }
-        let Ok(content) = fs::read_to_string(&file) else {
-            continue;
-        };
         // 正文按行匹配，记录 1 起始的行号与摘要。
-        let mut file_hits = 0usize;
-        for (idx, line) in content.lines().enumerate() {
+        if file_hits >= MAX_HITS_PER_FILE {
+            continue;
+        }
+        for (idx, lower_line) in entry.lower_lines.iter().enumerate() {
             if hits.len() >= MAX_SEARCH_HITS {
-                break;
+                break 'files;
             }
-            if line.to_lowercase().contains(&needle) {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
+            if lower_line.contains(&needle) {
+                let line_text = entry.lines.get(idx).map(String::as_str).unwrap_or("");
                 hits.push(SearchHit {
-                    path: path_str.clone(),
-                    rel_path: rel_path.clone(),
+                    path: entry.path.clone(),
+                    rel_path: entry.rel_path.clone(),
                     line: Some(idx + 1),
-                    snippet: make_snippet(line),
+                    snippet: make_snippet(line_text),
                     kind: "content".to_string(),
                 });
                 file_hits += 1;
-                if file_hits >= 5 {
+                if file_hits >= MAX_HITS_PER_FILE {
                     break;
                 }
             }
@@ -714,9 +973,30 @@ fn search_workspace_impl(workspace: &str, query: &str) -> Result<Vec<SearchHit>,
 }
 
 /// 前端可调用的命令：在工作区内搜索笔记。
+///
+/// 在阻塞线程池中执行文件遍历/缓存读取，并通过 `request_id` 取消过期请求。
 #[tauri::command]
-async fn search_workspace(workspace: String, query: String) -> Result<Vec<SearchHit>, String> {
-    search_workspace_impl(&workspace, &query)
+async fn search_workspace(
+    state: tauri::State<'_, SearchState>,
+    workspace: String,
+    query: String,
+    request_id: u64,
+) -> Result<Vec<SearchHit>, String> {
+    let search_state = state.inner().clone();
+    search_state
+        .latest_request_id
+        .fetch_max(request_id, Ordering::Relaxed);
+    tauri::async_runtime::spawn_blocking(move || {
+        search_workspace_impl(&workspace, &query, &search_state, request_id)
+    })
+    .await
+    .map_err(|e| format!("搜索任务执行失败：{e}"))?
+}
+
+/// 前端可调用的命令：清空搜索框/切换工作区时取消可能仍在执行的搜索。
+#[tauri::command]
+fn cancel_search(state: tauri::State<'_, SearchState>) {
+    state.latest_request_id.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -729,6 +1009,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(WorkspaceWatcherState::default())
+        .manage(SearchState::default())
         .invoke_handler(tauri::generate_handler![
             config_manager::load_app_config,
             config_manager::save_app_config,
@@ -742,8 +1023,10 @@ pub fn run() {
             rename_entry,
             delete_entry,
             search_workspace,
+            cancel_search,
             watch_workspace,
-            unwatch_workspace
+            unwatch_workspace,
+            save_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

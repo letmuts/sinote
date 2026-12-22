@@ -16,8 +16,8 @@ interface UseSearchOptions {
    * 即使重新选择同一个工作区路径，也会借此重置搜索状态。
    */
   workspaceSession: number;
-  /** 点击或回车选中某条结果后的回调（通常用于打开文件并跳转行号）。 */
-  onSelectHit: (hit: SearchHit) => void;
+  /** 点击或回车选中某条结果后的回调（通常用于打开文件并跳转/选中命中文本）。 */
+  onSelectHit: (hit: SearchHit, query: string) => void;
 }
 
 /** 搜索面板的全部状态；`session` 标记该状态所属的工作区会话。 */
@@ -98,6 +98,8 @@ export function useSearch({
     const trimmed = query.trim();
     if (!workspace || !trimmed) {
       searchReqRef.current += 1;
+      // 通知后端取消可能仍在执行的旧搜索请求。
+      void invoke("cancel_search").catch(() => undefined);
       setState((prev) => {
         const base =
           prev.session === workspaceSession ? prev : emptySearchState(workspaceSession);
@@ -117,6 +119,7 @@ export function useSearch({
         const results = await invoke<SearchHit[]>("search_workspace", {
           workspace,
           query: trimmed,
+          requestId: reqId,
         });
         if (reqId !== searchReqRef.current) return;
         setState((prev) =>
@@ -146,9 +149,9 @@ export function useSearch({
     (hit: SearchHit) => {
       setOpen(false);
       inputRef.current?.blur();
-      onSelectHit(hit);
+      onSelectHit(hit, query.trim());
     },
-    [onSelectHit, setOpen],
+    [onSelectHit, query, setOpen],
   );
 
   /** 搜索框键盘操作：Esc 关闭，Enter 打开第一条结果。 */

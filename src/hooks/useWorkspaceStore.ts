@@ -131,7 +131,10 @@ export function useWorkspaceStore({
   // 三者均在内容变化时重新计算，并通过 ref 提供给滚动/光标联动逻辑使用。
   const outline = useMemo(() => extractOutline(content), [content]);
   outlineRef.current = outline;
-  const previewHtml = useMemo(() => renderMarkdown(content), [content]);
+  const previewHtml = useMemo(
+    () => renderMarkdown(content, { workspace, documentPath: currentPath }),
+    [content, workspace, currentPath],
+  );
   const wordCount = useMemo(() => countWords(content), [content]);
 
   // ---------- 配置与进度写回 ----------
@@ -337,7 +340,7 @@ export function useWorkspaceStore({
    * 跳转优先级：显式传入的 `line`（如搜索结果）> 该文件已保存的浏览进度 > 第 1 行。
    */
   const openFile = useCallback(
-    async (path: string, line: number | null = null) => {
+    async (path: string, line: number | null = null, matchText: string | null = null) => {
       const ws = workspaceRef.current;
       if (!ws) return;
       // 切换文件前记录旧文档的浏览进度，确保不丢失。
@@ -384,6 +387,9 @@ export function useWorkspaceStore({
           if (seq !== openSeqRef.current) return;
           if (configRef.current?.editorMode === "preview") {
             if (targetLine > 1) scrollPreviewToLine(targetLine);
+          } else if (line && line > 0 && matchText) {
+            const selected = editorRef.current?.selectTextInLine(targetLine, matchText);
+            if (!selected) editorRef.current?.jumpToLine(targetLine);
           } else {
             editorRef.current?.jumpToLine(targetLine);
           }
@@ -735,10 +741,39 @@ export function useWorkspaceStore({
     [configRef, saveProgress],
   );
 
-  /** 拦截预览区链接点击：页内锚点滚动，外部链接交给系统浏览器打开。 */
+  /**
+   * 拦截预览区交互：
+   * - 任务列表复选框：回写源码对应行的 `[ ]` ↔ `[x]`；
+   * - 链接：页内锚点滚动，外部链接交给系统浏览器打开。
+   */
   const handlePreviewClick = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
       const target = event.target as HTMLElement;
+      const checkbox = target.closest<HTMLInputElement>("input.task-list-checkbox");
+      if (checkbox) {
+        const line = Number(checkbox.getAttribute("data-line"));
+        if (Number.isFinite(line) && line > 0) {
+          // 优先通过编辑器命令修改，保持撤销栈与选区状态；预览独立显示时直接改内容。
+          if (!editorRef.current?.toggleTaskAtLine(line)) {
+            const lines = contentRef.current.split("\n");
+            const index = line - 1;
+            if (index >= 0 && index < lines.length) {
+              const match = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/.exec(lines[index]);
+              if (match) {
+                const nextChar = match[2].toLowerCase() === "x" ? " " : "x";
+                lines[index] =
+                  lines[index].slice(0, match[1].length) +
+                  nextChar +
+                  lines[index].slice(match[1].length + 1);
+                const next = lines.join("\n");
+                contentRef.current = next;
+                setContent(next);
+              }
+            }
+          }
+        }
+        return;
+      }
       const anchor = target.closest("a");
       if (!anchor) return;
       const href = anchor.getAttribute("href");

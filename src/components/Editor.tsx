@@ -6,12 +6,16 @@
  * - 实时模式（livePreview）：单栏直接在 Markdown 上编辑，当前行显示源码，
  *   其他行隐藏语法标记并按渲染后的排版显示（类似 Obsidian 实时预览）
  *
- * 组件对外暴露 `jumpToLine` 和 `focus` 方法，供大纲点击与搜索跳转调用；
- * 内容和光标位置变化通过回调同步给父组件。
+ * 实时模式的语法结构识别统一来自 Lezer 语法树（含 GFM 表格/任务列表/删除线扩展），
+ * 不再依赖逐行正则解析；块级 Widget 的 HTML 仍交给 markdown-it 渲染。
+ *
+ * 组件对外暴露 `jumpToLine`、`toggleTaskAtLine` 和 `focus` 方法，供大纲点击、
+ * 搜索跳转与预览区复选框回写调用；内容和光标位置变化通过回调同步给父组件。
  */
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Compartment, EditorState, StateField, type Range } from "@codemirror/state";
+import { Compartment, EditorState, Facet, StateField, type Range } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -30,14 +34,38 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 import { languages } from "@codemirror/language-data";
 import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import type { SyntaxNode } from "@lezer/common";
 import { tags } from "@lezer/highlight";
+import { Strikethrough, Table, TaskList } from "@lezer/markdown";
 import { parseFrontmatter, type FrontmatterInfo } from "../lib/frontmatter";
-import { findHtmlBlocks, sanitizeHtml, type HtmlBlockRange } from "../lib/markdown";
+import {
+  imageErrorText,
+  resolveImageSource,
+  type ImageContext,
+  type ImageSourceResult,
+} from "../lib/images";
+import { renderMarkdownBlock, sanitizeHtml } from "../lib/markdown";
+import {
+  collectBlockImageRanges,
+  collectHtmlBlockRanges,
+  collectImageDefinitions,
+  collectTableRanges,
+  forEachNodeInRanges,
+  getImageDescriptor,
+  getMarkdownTree,
+  type BlockImageRange,
+  type HtmlBlockRange,
+  type TableRange,
+} from "../lib/markdownTree";
 
 /** 编辑器实例暴露给父组件的命令式方法。 */
 export interface EditorHandle {
   /** 跳转到指定行（1 起始）并将该行滚动到视图中间。 */
   jumpToLine: (line: number) => void;
+  /** 跳转到指定行并选中该行中的匹配文本（大小写不敏感），未找到返回 false。 */
+  selectTextInLine: (line: number, query: string) => boolean;
+  /** 切换指定行（1 起始）任务列表标记的勾选状态，成功返回 true。 */
+  toggleTaskAtLine: (line: number) => boolean;
   focus: () => void;
 }
 
@@ -46,11 +74,29 @@ interface EditorProps {
   value: string;
   /** 是否启用单栏实时渲染模式。 */
   livePreview?: boolean;
+  /** 当前工作区根目录（用于解析本地图片与保存粘贴图片）。 */
+  workspace?: string | null;
+  /** 当前笔记路径（用于解析相对图片路径与确定图片保存位置）。 */
+  documentPath?: string | null;
   /** 编辑器首次挂载时定位到的行号（1 起始），用于模式切换后恢复浏览位置。 */
   initialLine?: number;
   onChange: (value: string) => void;
   /** 光标所在行变化回调（1 起始行号），用于联动大纲高亮与阅读进度。 */
   onCursorLine?: (line: number) => void;
+  /** 图片相关操作失败时的提示回调。 */
+  onImageError?: (message: string) => void;
+}
+
+/** 实时模式图片解析所需的上下文（通过 CodeMirror Facet 注入并支持动态更新）。 */
+const imageContextFacet = Facet.define<ImageContext, ImageContext>({
+  combine(values) {
+    return values.length > 0 ? values[values.length - 1] : {};
+  },
+});
+
+/** 比较两个图片上下文是否一致，决定是否需要重建装饰。 */
+function isSameImageContext(a: ImageContext, b: ImageContext): boolean {
+  return a.workspace === b.workspace && a.documentPath === b.documentPath;
 }
 
 /** 计算文本中指定行号（1 起始）的行首字符偏移量，超出范围时取首/末行。 */
@@ -115,6 +161,7 @@ const markdownHighlightStyle = HighlightStyle.define([
   { tag: tags.heading, color: "var(--syntax-heading)", fontWeight: "700" },
   { tag: tags.strong, color: "var(--syntax-strong)", fontWeight: "700" },
   { tag: tags.emphasis, fontStyle: "italic" },
+  { tag: tags.strikethrough, textDecoration: "line-through" },
   { tag: tags.link, color: "var(--accent)", textDecoration: "underline" },
   { tag: tags.url, color: "var(--text-muted)" },
   { tag: tags.monospace, color: "var(--syntax-code)" },
@@ -154,21 +201,166 @@ class CodeFenceWidget extends WidgetType {
   }
 }
 
-/** 图片语法的占位小组件（非当前行时显示图片说明）。 */
+/** 将图片失败原因转换为回退文案。 */
+function imageFallbackLabel(alt: string, source: ImageSourceResult): string {
+  const label = alt || "图片";
+  const reason = source.status === "error" ? imageErrorText(source.reason) : "图片无法加载";
+  return `🖼 ${label}（${reason}）`;
+}
+
+/** 为行内图片/Wrapper 绑定“点击进入源码编辑”。 */
+function bindImageSourceReveal(element: HTMLElement, view: EditorView, pos: number) {
+  element.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const target = Math.max(0, Math.min(pos, view.state.doc.length));
+    view.dispatch({
+      selection: { anchor: target },
+      effects: EditorView.scrollIntoView(target, { y: "center" }),
+    });
+    view.focus();
+  });
+}
+
+/** 行内图片 Widget：光标离开当前行后显示真实图片（远程 / Base64 / 工作区本地）。 */
 class ImageWidget extends WidgetType {
-  constructor(private readonly alt: string) {
+  constructor(
+    private readonly alt: string,
+    private readonly source: ImageSourceResult,
+    private readonly from: number,
+  ) {
     super();
   }
 
   eq(other: WidgetType): boolean {
-    return other instanceof ImageWidget && other.alt === this.alt;
+    if (!(other instanceof ImageWidget)) return false;
+    if (other.alt !== this.alt || other.from !== this.from) return false;
+    if (other.source.status !== this.source.status) return false;
+    if (this.source.status === "ok" && other.source.status === "ok") {
+      return other.source.src === this.source.src && other.source.local === this.source.local;
+    }
+    if (this.source.status === "error" && other.source.status === "error") {
+      return other.source.reason === this.source.reason;
+    }
+    return false;
   }
 
-  toDOM(): HTMLElement {
-    const span = document.createElement("span");
-    span.className = "cm-live-image-widget";
-    span.textContent = this.alt ? `🖼 ${this.alt}` : "🖼 图片";
-    return span;
+  toDOM(view: EditorView): HTMLElement {
+    const wrapper = document.createElement("span");
+    wrapper.title = this.alt ? `图片：${this.alt}（点击编辑源码）` : "点击编辑图片源码";
+    bindImageSourceReveal(wrapper, view, this.from);
+
+    if (this.source.status === "error") {
+      wrapper.className = "cm-live-image-widget cm-live-image-fallback";
+      wrapper.textContent = imageFallbackLabel(this.alt, this.source);
+      return wrapper;
+    }
+
+    wrapper.className = "cm-live-image-inline";
+    const placeholder = document.createElement("span");
+    placeholder.className = "cm-live-image-placeholder";
+    placeholder.textContent = this.alt ? `图片加载中…（${this.alt}）` : "图片加载中…";
+
+    const img = document.createElement("img");
+    img.className = "cm-live-image-inline-img";
+    img.alt = this.alt;
+    img.style.display = "none";
+    img.addEventListener("load", () => {
+      placeholder.remove();
+      img.style.display = "";
+    });
+    img.addEventListener("error", () => {
+      wrapper.className = "cm-live-image-widget cm-live-image-fallback";
+      wrapper.textContent = `🖼 ${this.alt || "图片"}（加载失败）`;
+    });
+    wrapper.append(placeholder, img);
+    img.src = this.source.src;
+    return wrapper;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+/** 独立成行的图片块级 Widget：加载中占位、失败回退，并支持点击进入源码编辑。 */
+class ImageBlockWidget extends WidgetType {
+  constructor(
+    private readonly alt: string,
+    private readonly source: ImageSourceResult,
+    private readonly startLine: number,
+  ) {
+    super();
+  }
+
+  eq(other: WidgetType): boolean {
+    if (!(other instanceof ImageBlockWidget)) return false;
+    if (other.alt !== this.alt || other.startLine !== this.startLine) return false;
+    if (other.source.status !== this.source.status) return false;
+    if (this.source.status === "ok" && other.source.status === "ok") {
+      return other.source.src === this.source.src && other.source.local === this.source.local;
+    }
+    if (this.source.status === "error" && other.source.status === "error") {
+      return other.source.reason === this.source.reason;
+    }
+    return false;
+  }
+
+  get estimatedHeight(): number {
+    return 220;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrapper = document.createElement("div");
+    wrapper.className = "cm-live-image-block";
+    wrapper.title = "点击编辑图片源码";
+    wrapper.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.revealSource(view);
+    });
+
+    if (this.source.status === "error") {
+      wrapper.classList.add("cm-live-image-fallback");
+      wrapper.textContent = imageFallbackLabel(this.alt, this.source);
+      return wrapper;
+    }
+
+    const placeholder = document.createElement("div");
+    placeholder.className = "cm-live-image-placeholder cm-live-image-block-placeholder";
+    placeholder.textContent = this.alt ? `图片加载中…（${this.alt}）` : "图片加载中…";
+
+    const img = document.createElement("img");
+    img.className = "cm-live-image-block-img";
+    img.alt = this.alt;
+    img.style.display = "none";
+    img.addEventListener("load", () => {
+      placeholder.remove();
+      img.style.display = "";
+      view.requestMeasure();
+    });
+    img.addEventListener("error", () => {
+      wrapper.classList.add("cm-live-image-fallback");
+      wrapper.textContent = `🖼 ${this.alt || "图片"}（加载失败，点击编辑源码）`;
+      view.requestMeasure();
+    });
+    wrapper.append(placeholder, img);
+    img.src = this.source.src;
+    return wrapper;
+  }
+
+  private revealSource(view: EditorView) {
+    const line = Math.max(1, Math.min(this.startLine, view.state.doc.lines));
+    const pos = view.state.doc.line(line).from;
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: "center" }),
+    });
+    view.focus();
+  }
+
+  ignoreEvent(): boolean {
+    return true;
   }
 }
 
@@ -251,11 +443,14 @@ class HtmlInlineWidget extends WidgetType {
 /**
  * 块级 HTML Widget：显示经 DOMPurify 清洗后的整块 HTML。
  * 点击非交互区域（非 summary / 链接 / 表单控件）时跳转到源码起始行进行编辑。
+ * 通过 blockClass/title 复用于表格等其他块级渲染结果。
  */
 class HtmlBlockWidget extends WidgetType {
   constructor(
     private readonly html: string,
     private readonly startLine: number,
+    private readonly blockClass = "cm-live-html-block",
+    private readonly title = "点击编辑 HTML 源码",
   ) {
     super();
   }
@@ -264,7 +459,9 @@ class HtmlBlockWidget extends WidgetType {
     return (
       other instanceof HtmlBlockWidget &&
       other.html === this.html &&
-      other.startLine === this.startLine
+      other.startLine === this.startLine &&
+      other.blockClass === this.blockClass &&
+      other.title === this.title
     );
   }
 
@@ -274,9 +471,9 @@ class HtmlBlockWidget extends WidgetType {
 
   toDOM(view: EditorView): HTMLElement {
     const wrapper = document.createElement("div");
-    wrapper.className = "markdown-body cm-live-html-block";
+    wrapper.className = `markdown-body ${this.blockClass}`;
     wrapper.innerHTML = this.html;
-    wrapper.title = "点击编辑 HTML 源码";
+    wrapper.title = this.title;
     bindHtmlLinkClicks(wrapper);
     wrapper.addEventListener("mousedown", (event) => {
       const target = event.target as HTMLElement | null;
@@ -299,6 +496,64 @@ class HtmlBlockWidget extends WidgetType {
       effects: EditorView.scrollIntoView(pos, { y: "center" }),
     });
     view.focus();
+  }
+}
+
+/** 切换任务标记 `[ ]` ↔ `[x]`。 */
+function toggleTaskMarker(view: EditorView, markerFrom: number) {
+  const doc = view.state.doc;
+  if (markerFrom < 0 || markerFrom + 3 > doc.length) return;
+  const text = doc.sliceString(markerFrom, markerFrom + 3);
+  const match = /^\[([ xX])\]$/.exec(text);
+  if (!match) return;
+  const checked = match[1].toLowerCase() === "x";
+  view.dispatch({
+    changes: {
+      from: markerFrom + 1,
+      to: markerFrom + 2,
+      insert: checked ? " " : "x",
+    },
+  });
+}
+
+/** 任务列表复选框 Widget（点击直接修改对应 `[ ]` / `[x]` 源码）。 */
+class CheckboxWidget extends WidgetType {
+  constructor(
+    private readonly checked: boolean,
+    private readonly markerFrom: number,
+  ) {
+    super();
+  }
+
+  eq(other: WidgetType): boolean {
+    return (
+      other instanceof CheckboxWidget &&
+      other.checked === this.checked &&
+      other.markerFrom === this.markerFrom
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.className = "cm-live-task-checkbox";
+    input.checked = this.checked;
+    input.title = this.checked ? "标记为未完成" : "标记为已完成";
+    input.setAttribute("aria-label", input.title);
+    input.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    input.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleTaskMarker(view, this.markerFrom);
+    });
+    return input;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
   }
 }
 
@@ -352,166 +607,28 @@ class FrontmatterWidget extends WidgetType {
   }
 }
 
-/**
- * 为一行中的行内 Markdown（行内代码、加粗、斜体、删除线、链接、图片）
- * 生成装饰：隐藏语法标记并给内容应用对应样式，使其看起来像渲染后的文本。
- */
-function addInlineDecorations(text: string, lineFrom: number, out: DecoRange[]) {
-  const occupied: Array<[number, number]> = [];
-  const overlaps = (start: number, end: number) =>
-    occupied.some(([a, b]) => start < b && end > a);
-  const occupy = (start: number, end: number) => occupied.push([start, end]);
-
-  // 行内代码：`code`
-  for (const match of text.matchAll(/`([^`\n]+)`/g)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    out.push(Decoration.replace({}).range(lineFrom + start, lineFrom + start + 1));
-    out.push(
-      Decoration.mark({ class: "cm-live-inline-code" }).range(
-        lineFrom + start + 1,
-        lineFrom + end - 1,
-      ),
-    );
-    out.push(Decoration.replace({}).range(lineFrom + end - 1, lineFrom + end));
+/** 收集语法树节点的直接子节点。 */
+function directChildren(node: SyntaxNode): SyntaxNode[] {
+  const children: SyntaxNode[] = [];
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    children.push(child);
   }
-
-  // HTML 注释：非当前行直接隐藏（预览中同样不显示）。
-  for (const match of text.matchAll(/<!--[\s\S]*?-->/g)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    out.push(Decoration.replace({}).range(lineFrom + start, lineFrom + end));
-  }
-
-  // 成对行内 HTML 标签：<mark>text</mark>、<span style="...">text</span> 等。
-  for (const match of text.matchAll(
-    /<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*?)?>[\s\S]*?<\/\1>/g,
-  )) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    const safe = sanitizeHtml(match[0]);
-    const widget = safe.trim()
-      ? new HtmlInlineWidget(safe)
-      : new FilteredHtmlWidget();
-    out.push(Decoration.replace({ widget }).range(lineFrom + start, lineFrom + end));
-  }
-
-  // 独立行内 HTML 标签：<br>、<img>、<input> 等。
-  for (const match of text.matchAll(/<[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*?)?\/?>/g)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    if (/^<br\s*\/?>$/i.test(match[0])) {
-      out.push(
-        Decoration.replace({ widget: new BrWidget() }).range(
-          lineFrom + start,
-          lineFrom + end,
-        ),
-      );
-      continue;
-    }
-    const safe = sanitizeHtml(match[0]);
-    const widget = safe.trim()
-      ? new HtmlInlineWidget(safe)
-      : new FilteredHtmlWidget();
-    out.push(Decoration.replace({ widget }).range(lineFrom + start, lineFrom + end));
-  }
-
-  // 加粗：**text** 或 __text__
-  for (const match of text.matchAll(/(\*\*|__)([^*_\n]+?)\1/g)) {
-    const start = match.index ?? 0;
-    const marker = match[1];
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    const contentStart = start + marker.length;
-    const contentEnd = end - marker.length;
-    out.push(Decoration.replace({}).range(lineFrom + start, lineFrom + contentStart));
-    out.push(
-      Decoration.mark({ class: "cm-live-bold" }).range(
-        lineFrom + contentStart,
-        lineFrom + contentEnd,
-      ),
-    );
-    out.push(Decoration.replace({}).range(lineFrom + contentEnd, lineFrom + end));
-  }
-
-  // 斜体：*text* 或 _text_（避免匹配单词内部的 _）
-  for (const match of text.matchAll(/(?<![\w*_])(\*|_)([^*_\n]+?)\1(?![\w*_])/g)) {
-    const start = match.index ?? 0;
-    const marker = match[1];
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    const contentStart = start + marker.length;
-    const contentEnd = end - marker.length;
-    out.push(Decoration.replace({}).range(lineFrom + start, lineFrom + contentStart));
-    out.push(
-      Decoration.mark({ class: "cm-live-italic" }).range(
-        lineFrom + contentStart,
-        lineFrom + contentEnd,
-      ),
-    );
-    out.push(Decoration.replace({}).range(lineFrom + contentEnd, lineFrom + end));
-  }
-
-  // 删除线：~~text~~
-  for (const match of text.matchAll(/~~([^~\n]+?)~~/g)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    out.push(Decoration.replace({}).range(lineFrom + start, lineFrom + start + 2));
-    out.push(
-      Decoration.mark({ class: "cm-live-strike" }).range(
-        lineFrom + start + 2,
-        lineFrom + end - 2,
-      ),
-    );
-    out.push(Decoration.replace({}).range(lineFrom + end - 2, lineFrom + end));
-  }
-
-  // 链接 [text](url) 与图片 ![alt](url)
-  for (const match of text.matchAll(/(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlaps(start, end)) continue;
-    occupy(start, end);
-    if (match[1] === "!") {
-      out.push(
-        Decoration.replace({ widget: new ImageWidget(match[2]) }).range(
-          lineFrom + start,
-          lineFrom + end,
-        ),
-      );
-      continue;
-    }
-    const labelStart = start + 1;
-    const labelEnd = labelStart + match[2].length;
-    out.push(Decoration.replace({}).range(lineFrom + start, lineFrom + labelStart));
-    if (match[2].length > 0) {
-      out.push(
-        Decoration.mark({ class: "cm-live-link" }).range(
-          lineFrom + labelStart,
-          lineFrom + labelEnd,
-        ),
-      );
-    }
-    out.push(Decoration.replace({}).range(lineFrom + labelEnd, lineFrom + end));
-  }
+  return children;
 }
 
-// 按文档对象缓存块级 HTML 范围：光标移动时文档对象不变，可避免重复解析。
-const htmlBlockCache = new WeakMap<object, HtmlBlockRange[]>();
+// 按文档对象缓存块级结构范围（表格、HTML 块、独立成行图片、引用定义）：
+// 光标移动时文档对象不变，可复用结果。
+interface BlockRanges {
+  tables: TableRange[];
+  htmlBlocks: HtmlBlockRange[];
+  blockImages: BlockImageRange[];
+  imageDefinitions: Map<string, string>;
+}
+const blockRangesCache = new WeakMap<object, BlockRanges>();
 // 按文档对象缓存 Frontmatter 解析结果。
 const frontmatterCache = new WeakMap<object, FrontmatterInfo>();
+// 表格块 HTML 渲染缓存（相同源码与图片上下文不重复渲染/清洗）。
+const renderedTableCache = new Map<string, string>();
 
 /** 获取指定文档对象的 Frontmatter 解析结果（带缓存）。 */
 function getFrontmatter(doc: EditorState["doc"]): FrontmatterInfo {
@@ -523,161 +640,388 @@ function getFrontmatter(doc: EditorState["doc"]): FrontmatterInfo {
   return info;
 }
 
+/** 获取指定文档的表格、块级 HTML、独立图片与引用定义（带缓存）。 */
+function getBlockRanges(state: EditorState): BlockRanges {
+  const cached = blockRangesCache.get(state.doc);
+  if (cached) return cached;
+  const frontmatter = getFrontmatter(state.doc);
+  const tables = collectTableRanges(state, frontmatter);
+  const htmlBlocks = collectHtmlBlockRanges(state, frontmatter);
+  const imageDefinitions = collectImageDefinitions(state);
+
+  const excludedLines = new Set<number>();
+  if (frontmatter.hasFrontmatter) {
+    for (let n = 1; n <= Math.min(frontmatter.endLine, state.doc.lines); n += 1) {
+      excludedLines.add(n);
+    }
+  }
+  for (const block of htmlBlocks) {
+    for (let n = block.startLine; n <= block.endLine; n += 1) excludedLines.add(n);
+  }
+  for (const table of tables) {
+    for (let n = table.startLine; n <= table.endLine; n += 1) excludedLines.add(n);
+  }
+  const blockImages = collectBlockImageRanges(
+    state,
+    frontmatter,
+    imageDefinitions,
+    excludedLines,
+  );
+
+  const ranges: BlockRanges = { tables, htmlBlocks, blockImages, imageDefinitions };
+  blockRangesCache.set(state.doc, ranges);
+  return ranges;
+}
+
+/** 渲染表格块源码为清洗后的 HTML（带缓存）。 */
+function renderTableHtml(source: string, imageContext: ImageContext): string {
+  const cacheKey = `${imageContext.workspace ?? ""}\u0000${imageContext.documentPath ?? ""}\u0000${source}`;
+  const cached = renderedTableCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const html = renderMarkdownBlock(source, imageContext);
+  if (renderedTableCache.size >= 200) renderedTableCache.clear();
+  renderedTableCache.set(cacheKey, html);
+  return html;
+}
+
 /**
- * 遍历文档行，为实时模式生成整套装饰。
- * 光标/选区所在行/HTML 块保留原始 Markdown 便于编辑，其余内容则隐藏语法标记并应用排版样式；
- * 块级 HTML 在不编辑时渲染为清洗后的 HTML Widget，行内 HTML 替换为行内 Widget。
+ * 遍历可见范围内的 Lezer 语法树节点，为实时模式生成整套行内/行级装饰。
+ * 语法树提供精确节点与范围：不再使用正则解析 Markdown 结构。
+ * 光标/选区所在行、Frontmatter、HTML 块与表格块保留原始源码便于编辑，
+ * 其余内容隐藏语法标记并应用排版样式；HTML 片段渲染为清洗后的行内 Widget。
  */
 function buildLiveDecorations(view: EditorView): DecorationSet {
-  const doc = view.state.doc;
+  const state = view.state;
+  const doc = state.doc;
   const ranges: DecoRange[] = [];
-  const activeLines = new Set<number>();
 
   // 记录当前光标或选区覆盖的行（选区过大时最多处理 100 行，避免性能问题）。
-  for (const selection of view.state.selection.ranges) {
+  const activeLines = new Set<number>();
+  for (const selection of state.selection.ranges) {
     const startLine = doc.lineAt(selection.from).number;
     const endLine = doc.lineAt(selection.to).number;
     const limit = Math.min(endLine, startLine + 100);
     for (let n = startLine; n <= limit; n += 1) activeLines.add(n);
   }
 
-  const visibleRanges = view.visibleRanges;
-  const isLineVisible = (from: number, to: number) =>
-    visibleRanges.some((range) => from <= range.to && to >= range.from);
-
-  // 块级 HTML 行由 StateField 负责替换为块级 Widget（插件不能提供块级装饰），
-  // 这里只标记这些行，跳过普通 Markdown 行内装饰，避免与块级替换重叠。
-  let blocks = htmlBlockCache.get(doc);
-  if (!blocks) {
-    blocks = findHtmlBlocks(doc.toString());
-    htmlBlockCache.set(doc, blocks);
-  }
-  const htmlBlockLines = new Set<number>();
-  for (const block of blocks) {
-    const start = Math.min(block.startLine + 1, doc.lines);
-    const end = Math.max(start, Math.min(block.endLine, doc.lines));
-    for (let n = start; n <= end; n += 1) htmlBlockLines.add(n);
+  // 当前视口覆盖的行号集合，避免对视口外内容生成装饰。
+  const visibleLines = new Set<number>();
+  for (const range of view.visibleRanges) {
+    const startLine = doc.lineAt(range.from).number;
+    const endLine = doc.lineAt(range.to).number;
+    for (let n = startLine; n <= endLine; n += 1) visibleLines.add(n);
   }
 
-  // 实时模式下 Frontmatter 由 StateField 替换为元数据提示 Widget，
-  // 这里同样跳过这些行，避免把 `---` 当作水平分隔线处理。
+  // 预留行（Frontmatter、块级 HTML、表格）：这些行由块级 Widget 接管或显示纯源码，
+  // 不再叠加普通 Markdown 行内/行级装饰，避免与块替换范围重叠。
+  const reservedLines = new Set<number>();
   const frontmatter = getFrontmatter(doc);
   if (frontmatter.hasFrontmatter) {
     const last = Math.min(frontmatter.endLine, doc.lines);
-    for (let n = 1; n <= last; n += 1) htmlBlockLines.add(n);
+    for (let n = 1; n <= last; n += 1) reservedLines.add(n);
+  }
+  const blocks = getBlockRanges(state);
+  const imageContext = state.facet(imageContextFacet);
+  for (const block of blocks.htmlBlocks) {
+    for (let n = block.startLine; n <= block.endLine; n += 1) reservedLines.add(n);
+  }
+  for (const table of blocks.tables) {
+    for (let n = table.startLine; n <= table.endLine; n += 1) reservedLines.add(n);
+  }
+  for (const image of blocks.blockImages) {
+    for (let n = image.startLine; n <= image.endLine; n += 1) reservedLines.add(n);
   }
 
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
+  const isOpenLine = (line: number) => visibleLines.has(line) && !reservedLines.has(line);
+  const isActiveLine = (line: number) => activeLines.has(line);
+  const lineOf = (pos: number) =>
+    doc.lineAt(Math.max(0, Math.min(pos, doc.length))).number;
+  const slice = (from: number, to: number) => state.sliceDoc(from, to);
 
-  for (let n = 1; n <= doc.lines; n += 1) {
-    const line = doc.line(n);
-    const text = line.text;
-    // 块级 HTML 行已由 Widget 替换或需要完整显示源码，跳过普通 Markdown 装饰。
-    if (htmlBlockLines.has(n)) continue;
-    const visibleLine = isLineVisible(line.from, line.to);
-    const active = activeLines.has(n);
+  // 已由行内 HTML Widget 整体替换的范围（配对标签与子节点不再重复处理）。
+  const handledHtmlRanges: Array<[number, number]> = [];
+  const isHandledHtml = (node: SyntaxNode) =>
+    handledHtmlRanges.some(([from, to]) => node.from >= from && node.to <= to);
 
-    // 处理围栏代码块起止标记，并记录代码块内部行。
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(text);
-    if (!inFence && fenceMatch) {
-      inFence = true;
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
-      if (visibleLine) {
-        ranges.push(Decoration.line({ class: "cm-live-code-fence" }).range(line.from));
-        if (!active && line.length > 0) {
-          const info = fenceMatch[2].trim();
+  // 行级/代码/引用行去重集合。
+  const lineClassesAdded = new Set<string>();
+  const addLineClass = (line: number, className: string) => {
+    const key = `${line}:${className}`;
+    if (lineClassesAdded.has(key)) return;
+    lineClassesAdded.add(key);
+    ranges.push(Decoration.line({ class: className }).range(doc.line(line).from));
+  };
+
+  /** 隐藏标记范围；extraSpace 为 true 时连同紧随的一个空格/制表符一起隐藏。 */
+  const hideMark = (node: SyntaxNode, extraSpace = false) => {
+    let to = node.to;
+    if (extraSpace) {
+      const next = slice(to, Math.min(doc.length, to + 1));
+      if (next === " " || next === "\t") to += 1;
+    }
+    if (to > node.from) {
+      ranges.push(Decoration.replace({}).range(node.from, to));
+    }
+  };
+
+  /** 处理被成对标记包裹的行内节点（加粗/斜体/删除线/行内代码）。 */
+  const decorateDelimited = (
+    markName: string,
+    className: string,
+    children: SyntaxNode[],
+  ) => {
+    const marks = children.filter((child) => child.name === markName);
+    if (marks.length < 2) return;
+    const first = marks[0];
+    const last = marks[marks.length - 1];
+    ranges.push(Decoration.replace({}).range(first.from, first.to));
+    ranges.push(Decoration.replace({}).range(last.from, last.to));
+    if (last.from > first.to) {
+      ranges.push(Decoration.mark({ class: className }).range(first.to, last.from));
+    }
+  };
+
+  const tree = getMarkdownTree(state);
+  forEachNodeInRanges(tree, view.visibleRanges, (node) => {
+    const { name, from, to } = node;
+    if (isHandledHtml(node)) return false;
+    const startLine = lineOf(from);
+    const endLine = lineOf(Math.max(from, to - 1));
+
+    // ---------- 块级节点 ----------
+    const heading = /^(?:ATX|Setext)Heading([1-6])$/.exec(name);
+    if (heading) {
+      if (!isOpenLine(startLine)) return false;
+      addLineClass(startLine, `cm-live-h${heading[1]}`);
+      if (!isActiveLine(startLine) && name.startsWith("ATX")) {
+        for (const child of directChildren(node)) {
+          if (child.name === "HeaderMark") hideMark(child, true);
+        }
+      } else if (!isActiveLine(startLine)) {
+        for (const child of directChildren(node)) {
+          if (child.name === "HeaderMark") hideMark(child);
+        }
+      }
+      return undefined;
+    }
+
+    if (name === "Blockquote") {
+      for (let n = startLine; n <= endLine; n += 1) {
+        if (isOpenLine(n)) addLineClass(n, "cm-live-quote");
+      }
+      return undefined;
+    }
+
+    if (name === "QuoteMark") {
+      if (isOpenLine(startLine) && !isActiveLine(startLine)) hideMark(node, true);
+      return false;
+    }
+
+    if (name === "FencedCode") {
+      const children = directChildren(node);
+      const infoNode = children.find((child) => child.name === "CodeInfo");
+      const info = infoNode ? slice(infoNode.from, infoNode.to).trim() : "";
+      const codeMarks = children.filter((child) => child.name === "CodeMark");
+      const closingMark = codeMarks.length > 1 ? codeMarks[codeMarks.length - 1] : null;
+      const closingLine = closingMark ? lineOf(closingMark.from) : -1;
+
+      if (isOpenLine(startLine)) {
+        const opening = doc.line(startLine);
+        addLineClass(startLine, "cm-live-code-fence");
+        if (!isActiveLine(startLine) && opening.length > 0) {
           ranges.push(
             Decoration.replace({
               widget: new CodeFenceWidget(info ? `代码 · ${info}` : "代码"),
-            }).range(line.from, line.to),
+            }).range(opening.from, opening.to),
           );
         }
       }
-      continue;
+      const contentEnd = closingLine > startLine ? closingLine - 1 : endLine;
+      for (let n = startLine + 1; n <= contentEnd; n += 1) {
+        if (isOpenLine(n)) addLineClass(n, "cm-live-code-line");
+      }
+      if (closingLine > startLine && isOpenLine(closingLine)) {
+        const closing = doc.line(closingLine);
+        addLineClass(closingLine, "cm-live-code-fence");
+        if (!isActiveLine(closingLine) && closing.length > 0) {
+          ranges.push(
+            Decoration.replace({ widget: new CodeFenceWidget("代码结束") }).range(
+              closing.from,
+              closing.to,
+            ),
+          );
+        }
+      }
+      return false;
     }
 
-    if (inFence) {
-      const trimmed = text.trim();
-      const isClose =
-        trimmed.length >= fenceLen &&
-        trimmed[0] === fenceChar &&
-        trimmed.split("").every((ch) => ch === fenceChar);
-      if (isClose) {
-        inFence = false;
-        if (visibleLine) {
-          ranges.push(Decoration.line({ class: "cm-live-code-fence" }).range(line.from));
-          if (!active && line.length > 0) {
-            ranges.push(
-              Decoration.replace({ widget: new CodeFenceWidget("代码结束") }).range(
-                line.from,
-                line.to,
-              ),
-            );
+    if (name === "CodeBlock") {
+      for (let n = startLine; n <= endLine; n += 1) {
+        if (isOpenLine(n)) addLineClass(n, "cm-live-code-line");
+      }
+      return false;
+    }
+
+    if (name === "HorizontalRule") {
+      if (!isOpenLine(startLine)) return false;
+      const line = doc.line(startLine);
+      addLineClass(startLine, "cm-live-hr");
+      if (!isActiveLine(startLine) && line.length > 0) {
+        ranges.push(Decoration.replace({ widget: new HrWidget() }).range(line.from, line.to));
+      }
+      return false;
+    }
+
+    if (name === "Table") return false;
+    if (name === "HTMLBlock" || name === "CommentBlock" || name === "ProcessingInstructionBlock") {
+      return false;
+    }
+    if (name === "LinkReference") return false;
+
+    // ---------- 任务列表 ----------
+    if (name === "TaskMarker") {
+      if (!isOpenLine(startLine) || isActiveLine(startLine)) return false;
+      const task = node.parent;
+      const item = task?.parent;
+      const listMark =
+        item && item.name === "ListItem"
+          ? directChildren(item).find((child) => child.name === "ListMark")
+          : undefined;
+      const checked = /^\[[xX]\]$/.test(slice(from, Math.min(to, from + 3)));
+      const replaceFrom = listMark && lineOf(listMark.from) === startLine ? listMark.from : from;
+      const widget = new CheckboxWidget(checked, from);
+      if (to > replaceFrom) {
+        ranges.push(Decoration.replace({ widget }).range(replaceFrom, to));
+      }
+      if (checked) addLineClass(startLine, "cm-live-task-done");
+      return false;
+    }
+
+    // ---------- 行内节点 ----------
+    if (!isOpenLine(startLine) || isActiveLine(startLine)) {
+      // 行内节点位于当前行/预留行：保持源码显示；跳过子树避免继续生成装饰。
+      if (
+        name !== "Document" &&
+        name !== "Paragraph" &&
+        name !== "BulletList" &&
+        name !== "OrderedList" &&
+        name !== "ListItem" &&
+        name !== "Task"
+      ) {
+        return false;
+      }
+      return undefined;
+    }
+
+    if (name === "StrongEmphasis" || name === "Emphasis" || name === "Strikethrough") {
+      const children = directChildren(node);
+      if (name === "Strikethrough") {
+        decorateDelimited("StrikethroughMark", "cm-live-strike", children);
+      } else if (name === "StrongEmphasis") {
+        decorateDelimited("EmphasisMark", "cm-live-bold", children);
+      } else {
+        decorateDelimited("EmphasisMark", "cm-live-italic", children);
+      }
+      return undefined;
+    }
+
+    if (name === "InlineCode") {
+      decorateDelimited("CodeMark", "cm-live-inline-code", directChildren(node));
+      return false;
+    }
+
+    if (name === "Link") {
+      const marks = directChildren(node).filter((child) => child.name === "LinkMark");
+      if (marks.length >= 2) {
+        const open = marks[0];
+        const close = marks[1];
+        ranges.push(Decoration.replace({}).range(open.from, open.to));
+        if (to > close.from) {
+          ranges.push(Decoration.replace({}).range(close.from, to));
+        }
+        if (close.from > open.to) {
+          ranges.push(Decoration.mark({ class: "cm-live-link" }).range(open.to, close.from));
+        }
+      }
+      return undefined;
+    }
+
+    if (name === "Image") {
+      const descriptor = getImageDescriptor(state, node, blocks.imageDefinitions);
+      const source: ImageSourceResult =
+        descriptor.destination !== null
+          ? resolveImageSource(descriptor.destination, imageContext)
+          : { status: "error", reason: "unresolved" };
+      ranges.push(
+        Decoration.replace({
+          widget: new ImageWidget(descriptor.alt, source, from),
+        }).range(from, to),
+      );
+      return false;
+    }
+
+    if (name === "HTMLTag") {
+      const tagText = slice(from, to);
+      // 闭合标签由配对的起始标签统一处理；未配对的闭合标签保留源码。
+      if (tagText.startsWith("</")) return false;
+      const nameMatch = /^<([a-zA-Z][a-zA-Z0-9-]*)/.exec(tagText);
+      if (!nameMatch) return false;
+      const tagName = nameMatch[1];
+      const isVoid =
+        /\/>$/.test(tagText) ||
+        /^(?:br|img|input|hr|meta|link|area|base|col|embed|param|source|track|wbr)$/i.test(
+          tagName,
+        );
+      if (!isVoid) {
+        const line = doc.line(startLine);
+        const lineText = line.text;
+        const closingTag = `</${tagName.toLowerCase()}`;
+        const searchFrom = to - line.from;
+        const index = lineText.toLowerCase().indexOf(closingTag, searchFrom);
+        if (index >= 0) {
+          const closeEndInLine = lineText.indexOf(">", index + closingTag.length);
+          if (closeEndInLine >= 0) {
+            const closeEnd = line.from + closeEndInLine + 1;
+            const raw = slice(from, closeEnd);
+            const safe = sanitizeHtml(raw);
+            const widget = safe.trim() ? new HtmlInlineWidget(safe) : new FilteredHtmlWidget();
+            ranges.push(Decoration.replace({ widget }).range(from, closeEnd));
+            handledHtmlRanges.push([from, closeEnd]);
+            return false;
           }
         }
-        continue;
       }
-      if (visibleLine) {
-        ranges.push(Decoration.line({ class: "cm-live-code-line" }).range(line.from));
+      if (/^<br\s*\/?>$/i.test(tagText)) {
+        ranges.push(Decoration.replace({ widget: new BrWidget() }).range(from, to));
+        handledHtmlRanges.push([from, to]);
+        return false;
       }
-      continue;
+      const safe = sanitizeHtml(tagText);
+      const widget = safe.trim() ? new HtmlInlineWidget(safe) : new FilteredHtmlWidget();
+      ranges.push(Decoration.replace({ widget }).range(from, to));
+      handledHtmlRanges.push([from, to]);
+      return false;
     }
 
-    if (!visibleLine) continue;
-
-    // 标题：应用字号/粗细样式，非当前行隐藏 `#` 前缀。
-    const headingMatch = /^\s{0,3}(#{1,6})(?:[ \t]+|$)/.exec(text);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      ranges.push(Decoration.line({ class: `cm-live-h${level}` }).range(line.from));
-      if (!active) {
-        ranges.push(
-          Decoration.replace({}).range(line.from, line.from + headingMatch[0].length),
-        );
-      }
-    } else {
-      // 引用块：添加左边框样式，非当前行隐藏 `>` 前缀。
-      const quoteMatch = /^\s{0,3}(?:>[ \t]?)+/.exec(text);
-      if (quoteMatch) {
-        ranges.push(Decoration.line({ class: "cm-live-quote" }).range(line.from));
-        if (!active) {
-          ranges.push(
-            Decoration.replace({}).range(line.from, line.from + quoteMatch[0].length),
-          );
-        }
-      }
+    if (name === "Comment" || name === "ProcessingInstruction") {
+      ranges.push(Decoration.replace({}).range(from, to));
+      handledHtmlRanges.push([from, to]);
+      return false;
     }
 
-    // 水平分隔线：非当前行替换为一条视觉分隔线。
-    if (/^\s{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(text)) {
-      ranges.push(Decoration.line({ class: "cm-live-hr" }).range(line.from));
-      if (!active && line.length > 0) {
-        ranges.push(
-          Decoration.replace({ widget: new HrWidget() }).range(line.from, line.to),
-        );
-      }
-      continue;
-    }
-
-    // 非当前行处理行内 Markdown 语法，当前行保持原始源码可见。
-    if (!active) {
-      addInlineDecorations(text, line.from, ranges);
-    }
-  }
+    return undefined;
+  });
 
   // 排序后生成装饰集合，避免范围重叠导致的顺序问题。
   return Decoration.set(ranges, true);
 }
 
 /**
- * 构建块级 HTML 替换装饰。
+ * 构建块级替换装饰（Frontmatter、块级 HTML、表格）。
  * CodeMirror 要求块级装饰（block: true）必须由 StateField 提供，
- * 不能放在 ViewPlugin 中。光标/选区位于某个 HTML 块内时，该块保留原始源码。
+ * 不能放在 ViewPlugin 中。光标/选区位于块内时保留原始源码。
  */
-function buildHtmlBlockDecorations(state: EditorState): DecorationSet {
+function buildBlockDecorations(state: EditorState): DecorationSet {
   const doc = state.doc;
   const ranges: DecoRange[] = [];
 
@@ -697,19 +1041,14 @@ function buildHtmlBlockDecorations(state: EditorState): DecorationSet {
     }
   }
 
-  let blocks = htmlBlockCache.get(doc);
-  if (!blocks) {
-    blocks = findHtmlBlocks(doc.toString());
-    htmlBlockCache.set(doc, blocks);
-  }
+  const blocks = getBlockRanges(state);
+  const imageContext = state.facet(imageContextFacet);
 
-  for (const block of blocks) {
-    const start = Math.min(block.startLine + 1, doc.lines);
+  for (const block of blocks.htmlBlocks) {
+    const start = Math.min(block.startLine, doc.lines);
     const end = Math.max(start, Math.min(block.endLine, doc.lines));
-    const startLine = doc.line(start);
-    const endLine = doc.line(end);
-    const blockFrom = startLine.from;
-    const blockTo = endLine.to;
+    const blockFrom = doc.line(start).from;
+    const blockTo = doc.line(end).to;
     // 判断当前选区是否与这个 HTML 块相交。
     const active = state.selection.ranges.some(
       (range) => range.from <= blockTo && range.to >= blockFrom,
@@ -720,21 +1059,69 @@ function buildHtmlBlockDecorations(state: EditorState): DecorationSet {
     const html = safe.trim()
       ? safe
       : '<div class="cm-live-html-filtered">已过滤不安全的 HTML 内容</div>';
-    const widget = new HtmlBlockWidget(html, start);
+    const widget = new HtmlBlockWidget(
+      html,
+      start,
+      "cm-live-html-block",
+      "点击编辑 HTML 源码",
+    );
+    ranges.push(Decoration.replace({ widget, block: true }).range(blockFrom, blockTo));
+  }
+
+  for (const table of blocks.tables) {
+    const start = Math.min(table.startLine, doc.lines);
+    const end = Math.max(start, Math.min(table.endLine, doc.lines));
+    const blockFrom = doc.line(start).from;
+    const blockTo = doc.line(end).to;
+    const active = state.selection.ranges.some(
+      (range) => range.from <= blockTo && range.to >= blockFrom,
+    );
+    if (active) continue;
+
+    const html = renderTableHtml(table.source, imageContext);
+    // 若渲染结果不是表格（极端情况下与预览端判定不一致），退回源码显示以保证可用。
+    if (!/<table[\s>]/i.test(html)) continue;
+    const widget = new HtmlBlockWidget(
+      html,
+      start,
+      "cm-live-table-block",
+      "点击编辑表格源码",
+    );
+    ranges.push(Decoration.replace({ widget, block: true }).range(blockFrom, blockTo));
+  }
+
+  for (const image of blocks.blockImages) {
+    const start = Math.min(image.startLine, doc.lines);
+    const end = Math.max(start, Math.min(image.endLine, doc.lines));
+    const blockFrom = doc.line(start).from;
+    const blockTo = doc.line(end).to;
+    const active = state.selection.ranges.some(
+      (range) => range.from <= blockTo && range.to >= blockFrom,
+    );
+    if (active) continue;
+    const source: ImageSourceResult =
+      image.destination !== null
+        ? resolveImageSource(image.destination, imageContext)
+        : { status: "error", reason: "unresolved" };
+    const widget = new ImageBlockWidget(image.alt, source, start);
     ranges.push(Decoration.replace({ widget, block: true }).range(blockFrom, blockTo));
   }
 
   return Decoration.set(ranges, true);
 }
 
-/** 块级 HTML 装饰状态字段：文档或选区变化时重新计算。 */
-const liveHtmlBlockField = StateField.define<DecorationSet>({
+/** 块级结构装饰状态字段：文档、选区或图片上下文变化时重新计算。 */
+const liveBlockField = StateField.define<DecorationSet>({
   create(state) {
-    return buildHtmlBlockDecorations(state);
+    return buildBlockDecorations(state);
   },
   update(decorations, tr) {
-    if (tr.docChanged || tr.selection) {
-      return buildHtmlBlockDecorations(tr.state);
+    const contextChanged = !isSameImageContext(
+      tr.startState.facet(imageContextFacet),
+      tr.state.facet(imageContextFacet),
+    );
+    if (tr.docChanged || tr.selection || contextChanged) {
+      return buildBlockDecorations(tr.state);
     }
     return decorations;
   },
@@ -751,7 +1138,11 @@ const livePreviewPlugin = ViewPlugin.fromClass(
     }
 
     update(update: ViewUpdate) {
-      if (update.docChanged || update.selectionSet || update.viewportChanged) {
+      const contextChanged = !isSameImageContext(
+        update.startState.facet(imageContextFacet),
+        update.state.facet(imageContextFacet),
+      );
+      if (update.docChanged || update.selectionSet || update.viewportChanged || contextChanged) {
         this.decorations = buildLiveDecorations(update.view);
       }
     }
@@ -800,14 +1191,140 @@ const sourceFrontmatterPlugin = ViewPlugin.fromClass(
   },
 );
 
-/** 实时模式需要同时启用的扩展：行内渲染插件 + 块级 HTML / Frontmatter 字段。 */
-const livePreviewExtension = [livePreviewPlugin, liveHtmlBlockField];
+/** 实时模式需要同时启用的扩展：语法树行内/行级装饰插件 + 块级结构字段。 */
+const livePreviewExtension = [livePreviewPlugin, liveBlockField];
 
 /** 编辑 / 分栏模式下启用的扩展：Frontmatter 行样式。 */
 const sourceFrontmatterExtension = [sourceFrontmatterPlugin];
 
+// ---------- 粘贴 / 拖拽图片入库 ----------
+
+const IMAGE_MIME_EXTENSIONS: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/bmp": "bmp",
+};
+const SUPPORTED_IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+const MAX_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+/** 根据 MIME 或文件名推断可保存的图片扩展名。 */
+function getImageExtension(file: File): string | null {
+  const byMime = IMAGE_MIME_EXTENSIONS[file.type.toLowerCase()];
+  if (byMime) return byMime;
+  const name = file.name.toLowerCase();
+  const dot = name.lastIndexOf(".");
+  if (dot >= 0) {
+    const ext = name.slice(dot + 1);
+    if (SUPPORTED_IMAGE_EXTENSIONS.has(ext)) return ext === "jpeg" ? "jpg" : ext;
+  }
+  return null;
+}
+
+/** 从剪贴板数据中提取图片文件。 */
+function getClipboardImageFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const files: File[] = [];
+  if (data.items) {
+    for (const item of Array.from(data.items)) {
+      if (item.kind !== "file" || !item.type.toLowerCase().startsWith("image/")) continue;
+      const file = item.getAsFile();
+      if (file && getImageExtension(file)) files.push(file);
+    }
+  }
+  if (files.length === 0 && data.files) {
+    for (const file of Array.from(data.files)) {
+      if (file.type.toLowerCase().startsWith("image/") && getImageExtension(file)) {
+        files.push(file);
+      }
+    }
+  }
+  return files;
+}
+
+/** 从拖拽数据中提取图片文件。 */
+function getDroppedImageFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const files: File[] = [];
+  for (const file of Array.from(data.files ?? [])) {
+    if (file.type.toLowerCase().startsWith("image/") && getImageExtension(file)) {
+      files.push(file);
+    }
+  }
+  return files;
+}
+
+/** 生成 Markdown 图片 alt 文本（去掉文件名扩展名与特殊字符）。 */
+function imageAltFromFile(file: File, fallback: string): string {
+  const base = file.name.replace(/\.[^.]+$/, "").replace(/[[\]\n\r]/g, "").trim();
+  return base || fallback;
+}
+
+/**
+ * 将粘贴/拖拽的图片文件保存到当前笔记所在目录的 `assets/` 下，
+ * 并插入 `![alt](assets/xxx.png)` 引用。
+ */
+async function saveAndInsertImages(
+  view: EditorView,
+  files: File[],
+  position: number,
+  fallbackAlt: string,
+  onError?: (message: string) => void,
+) {
+  const context = view.state.facet(imageContextFacet);
+  if (!context.workspace || !context.documentPath) {
+    onError?.("请先打开工作区与笔记后再插入图片");
+    return;
+  }
+  const snippets: string[] = [];
+  for (const file of files) {
+    const extension = getImageExtension(file);
+    if (!extension) {
+      onError?.(`不支持的图片格式：${file.name || file.type || "未知"}`);
+      continue;
+    }
+    if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+      onError?.(`图片过大（超过 20MB）：${file.name || "剪贴板图片"}`);
+      continue;
+    }
+    try {
+      const buffer = await file.arrayBuffer();
+      const bytes = Array.from(new Uint8Array(buffer));
+      const saved = await invoke<{ path: string; markdownPath: string }>("save_image", {
+        workspace: context.workspace,
+        documentPath: context.documentPath,
+        extension,
+        bytes,
+      });
+      const alt = imageAltFromFile(file, fallbackAlt);
+      snippets.push(`![${alt}](${saved.markdownPath})`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      onError?.(`保存图片失败：${message}`);
+    }
+  }
+  if (snippets.length === 0) return;
+  const insertText = snippets.join("\n");
+  const safePos = Math.max(0, Math.min(position, view.state.doc.length));
+  view.dispatch({
+    changes: { from: safePos, insert: insertText },
+    selection: { anchor: safePos + insertText.length },
+  });
+}
+
 export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
-  { value, livePreview = false, initialLine = 1, onChange, onCursorLine },
+  {
+    value,
+    livePreview = false,
+    workspace = null,
+    documentPath = null,
+    initialLine = 1,
+    onChange,
+    onCursorLine,
+    onImageError,
+  },
   ref,
 ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -818,14 +1335,22 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     liveCompartmentRef.current = new Compartment();
   }
   const liveCompartment = liveCompartmentRef.current;
+  // 用于动态更新图片解析上下文（工作区/当前笔记路径）。
+  const imageContextCompartmentRef = useRef<Compartment | null>(null);
+  if (!imageContextCompartmentRef.current) {
+    imageContextCompartmentRef.current = new Compartment();
+  }
+  const imageContextCompartment = imageContextCompartmentRef.current;
   // 外部同步内容时置为 true，避免把程序化更新再次触发 onChange。
   const suppressRef = useRef(false);
   // 回调保存在 ref 中，使编辑器只需初始化一次仍能调用最新回调。
   const onChangeRef = useRef(onChange);
   const onCursorLineRef = useRef(onCursorLine);
+  const onImageErrorRef = useRef(onImageError);
 
   onChangeRef.current = onChange;
   onCursorLineRef.current = onCursorLine;
+  onImageErrorRef.current = onImageError;
 
   // 首次挂载时创建 EditorView，卸载时销毁。
   useEffect(() => {
@@ -845,13 +1370,52 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         drawSelection(),
         dropCursor(),
         EditorView.lineWrapping,
-        // 传入语言描述列表，让围栏代码块按语言高亮。
-        markdown({ codeLanguages: languages }),
+        // 传入语言描述列表，让围栏代码块按语言高亮；启用与预览对齐的 GFM 扩展。
+        markdown({
+          codeLanguages: languages,
+          extensions: [Table, TaskList, Strikethrough],
+        }),
         syntaxHighlighting(markdownHighlightStyle),
         editorTheme,
+        imageContextCompartment.of(
+          imageContextFacet.of({ workspace, documentPath }),
+        ),
         liveCompartment.of(
           livePreview ? livePreviewExtension : sourceFrontmatterExtension,
         ),
+        // 粘贴/拖拽图片：保存到工作区 assets 目录并插入 Markdown 引用。
+        EditorView.domEventHandlers({
+          paste(event, view) {
+            const files = getClipboardImageFiles(event.clipboardData);
+            if (files.length === 0) return false;
+            event.preventDefault();
+            const pos = view.state.selection.main.from;
+            void saveAndInsertImages(
+              view,
+              files,
+              pos,
+              "粘贴图片",
+              (message) => onImageErrorRef.current?.(message),
+            );
+            return true;
+          },
+          drop(event, view) {
+            const files = getDroppedImageFiles(event.dataTransfer);
+            if (files.length === 0) return false;
+            event.preventDefault();
+            const pos =
+              view.posAtCoords({ x: event.clientX, y: event.clientY }) ??
+              view.state.selection.main.from;
+            void saveAndInsertImages(
+              view,
+              files,
+              pos,
+              "拖拽图片",
+              (message) => onImageErrorRef.current?.(message),
+            );
+            return true;
+          },
+        }),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         // 监听文档与选区变化，分别同步内容与光标行号。
         EditorView.updateListener.of((update) => {
@@ -894,6 +1458,17 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     });
   }, [liveCompartment, livePreview]);
 
+  // 工作区或当前笔记变化时更新图片解析上下文，触发实时模式图片重新解析。
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const next = { workspace, documentPath };
+    if (isSameImageContext(view.state.facet(imageContextFacet), next)) return;
+    view.dispatch({
+      effects: imageContextCompartment.reconfigure(imageContextFacet.of(next)),
+    });
+  }, [imageContextCompartment, workspace, documentPath]);
+
   // 当父组件切换文件或从预览模式返回时，将新内容同步到编辑器。
   useEffect(() => {
     const view = viewRef.current;
@@ -909,7 +1484,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     suppressRef.current = false;
   }, [value]);
 
-  // 暴露命令式方法给父组件（大纲跳转、搜索结果定位）。
+  // 暴露命令式方法给父组件（大纲跳转、搜索结果定位、预览区任务勾选回写）。
   useImperativeHandle(
     ref,
     () => ({
@@ -923,6 +1498,38 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
           effects: EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
         });
         view.focus();
+      },
+      selectTextInLine(line: number, query: string): boolean {
+        const view = viewRef.current;
+        if (!view) return false;
+        const needle = query.trim();
+        if (!needle) return false;
+        const clamped = Math.max(1, Math.min(Math.floor(line), view.state.doc.lines));
+        const lineInfo = view.state.doc.line(clamped);
+        const index = lineInfo.text.toLowerCase().indexOf(needle.toLowerCase());
+        if (index < 0) return false;
+        const from = lineInfo.from + index;
+        const to = from + needle.length;
+        view.dispatch({
+          selection: { anchor: from, head: Math.min(to, lineInfo.to) },
+          effects: EditorView.scrollIntoView(from, { y: "center" }),
+        });
+        view.focus();
+        return true;
+      },
+      toggleTaskAtLine(line: number): boolean {
+        const view = viewRef.current;
+        if (!view) return false;
+        const clamped = Math.max(1, Math.min(Math.floor(line), view.state.doc.lines));
+        const lineInfo = view.state.doc.line(clamped);
+        const match = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/.exec(lineInfo.text);
+        if (!match) return false;
+        const markerPos = lineInfo.from + match[1].length;
+        const nextChar = match[2].toLowerCase() === "x" ? " " : "x";
+        view.dispatch({
+          changes: { from: markerPos, to: markerPos + 1, insert: nextChar },
+        });
+        return true;
       },
       focus() {
         viewRef.current?.focus();

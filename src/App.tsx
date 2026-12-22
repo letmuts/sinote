@@ -36,6 +36,7 @@ import { useToast } from "./hooks/useToast";
 import { useWorkspaceEvents } from "./hooks/useWorkspaceEvents";
 import { useWorkspaceStore } from "./hooks/useWorkspaceStore";
 import { basename, relativeDisplay } from "./lib/path";
+import { applySearchHighlight } from "./lib/searchHighlight";
 import type { SearchHit, TreeNode } from "./types";
 
 export default function App() {
@@ -84,10 +85,10 @@ export default function App() {
     promptDelete,
   } = useWorkspaceStore({ config, configLoaded, configRef, updateConfig, showToast });
 
-  // 点击搜索结果：打开对应文件并跳转到命中行（文件名命中时 line 为 null）。
+  // 点击搜索结果：打开对应文件并跳转到命中行；正文命中时在编辑器中选中命中文本。
   const handleSelectHit = useCallback(
-    (hit: SearchHit) => {
-      void openFile(hit.path, hit.line);
+    (hit: SearchHit, query: string) => {
+      void openFile(hit.path, hit.line, hit.kind === "content" ? query : null);
     },
     [openFile],
   );
@@ -103,6 +104,13 @@ export default function App() {
     selectHit,
     handleKeyDown: handleSearchKeyDown,
   } = useSearch({ workspace, workspaceSession, onSelectHit: handleSelectHit });
+
+  // 搜索框非空时，在预览区（渲染后的 Markdown 页面）黄色高亮匹配文字。
+  useEffect(() => {
+    const container = previewRef.current;
+    if (!container) return;
+    applySearchHighlight(container, searchQuery);
+  }, [previewHtml, searchQuery, config?.editorMode, previewRef]);
 
   const startResize = usePanelResize({ configRef, updateConfig });
 
@@ -347,9 +355,12 @@ export default function App() {
                       ref={editorRef}
                       value={content}
                       livePreview={config.editorMode === "live"}
+                      workspace={workspace}
+                      documentPath={currentPath}
                       initialLine={workspaceConfig?.readingProgress[currentPath] ?? 1}
                       onChange={handleContentChange}
                       onCursorLine={handleCursorLine}
+                      onImageError={(message) => showToast(message, "error")}
                     />
                   </div>
                 )}

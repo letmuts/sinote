@@ -396,6 +396,66 @@ button:focus-visible {
   overflow-y: auto;
 }
 
+/* 按文件分组的搜索结果 */
+.search-group {
+  margin-bottom: 2px;
+}
+
+.search-group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.search-group-header:hover {
+  background: var(--hover);
+}
+
+.search-group-caret {
+  flex: 0 0 auto;
+  width: 12px;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.search-group-path {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.search-group-count {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--hover);
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.search-group-hits {
+  padding-left: 12px;
+}
+
+.search-snippet-mark,
+.markdown-body mark.search-highlight {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: rgba(250, 204, 21, 0.5);
+  color: inherit;
+}
+
 .search-hit {
   display: block;
   width: 100%;
@@ -886,12 +946,87 @@ button:focus-visible {
   text-decoration: underline;
 }
 
+/* 任务列表 */
+.cm-live-task-checkbox {
+  margin: 0 0.4em 0 0;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.cm-line.cm-live-task-done {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
 .cm-live-image-widget {
   display: inline-block;
   padding: 1px 6px;
   border: 1px dashed var(--border-strong);
   border-radius: 4px;
   color: var(--text-muted);
+  font-size: 0.9em;
+  font-family: var(--font-sans);
+}
+
+/* 行内图片与加载占位 */
+.cm-live-image-inline {
+  display: inline-block;
+  vertical-align: middle;
+  line-height: 1.2;
+}
+
+.cm-live-image-inline-img {
+  max-width: 100%;
+  max-height: 260px;
+  vertical-align: middle;
+  border-radius: 4px;
+}
+
+.cm-live-image-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 4px;
+  background: var(--sidebar-bg);
+  color: var(--text-faint);
+  font-family: var(--font-sans);
+  font-size: 0.85em;
+}
+
+/* 独立成行的块级图片 */
+.cm-live-image-block {
+  margin: 8px 0;
+  text-align: center;
+  cursor: text;
+}
+
+.cm-live-image-block-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 6px;
+}
+
+.cm-live-image-block-placeholder {
+  display: flex;
+  justify-content: center;
+  padding: 18px;
+  border-radius: 8px;
+  font-size: 0.9em;
+}
+
+.cm-live-image-block.cm-live-image-fallback {
+  display: flex;
+  justify-content: center;
+  padding: 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  background: var(--sidebar-bg);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
   font-size: 0.9em;
 }
 
@@ -1063,6 +1198,20 @@ button:focus-visible {
   border-radius: 4px;
 }
 
+/* 图片无法解析或超出 Base64 限制时的预览回退占位 */
+.markdown-body .md-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 4px;
+  background: var(--sidebar-bg);
+  color: var(--text-muted);
+  font-size: 0.9em;
+  font-family: var(--font-sans);
+}
+
 .markdown-body hr {
   margin: 1.6em 0;
   border: none;
@@ -1071,6 +1220,27 @@ button:focus-visible {
 
 .markdown-body input[type="checkbox"] {
   margin-right: 0.4em;
+}
+
+/* GFM 任务列表 */
+.markdown-body ul.contains-task-list,
+.markdown-body ol.contains-task-list {
+  padding-left: 0.4em;
+  list-style: none;
+}
+
+.markdown-body li.task-list-item {
+  list-style: none;
+}
+
+.markdown-body li.task-list-item > p {
+  margin: 0;
+}
+
+.markdown-body input.task-list-checkbox {
+  margin: 0 0.45em 0 0;
+  vertical-align: middle;
+  cursor: pointer;
 }
 
 /* 内嵌 HTML 中常见标签的补充样式 */
@@ -1256,6 +1426,20 @@ button:focus-visible {
   background: var(--sidebar-bg);
   white-space: normal;
   cursor: text;
+}
+
+/* 表格块 Widget：直接复用预览排版，点击进入源码编辑 */
+.markdown-body.cm-live-table-block {
+  margin: 8px 0;
+  cursor: text;
+}
+
+.markdown-body.cm-live-table-block > :first-child {
+  margin-top: 0;
+}
+
+.markdown-body.cm-live-table-block > :last-child {
+  margin-bottom: 0;
 }
 
 .markdown-body.cm-live-html-block > :first-child {

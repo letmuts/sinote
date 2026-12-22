@@ -74,7 +74,8 @@ fn scan_and_search_only_markdown() {
     let hidden_content = fs::read_to_string(dir.join(".hidden.md")).unwrap();
     assert!(hidden_content.starts_with("---\n"));
     assert!(hidden_content.contains("uuid: "));
-    let hits = search_workspace_impl(&ws, "needle").unwrap();
+    let search_state = SearchState::default();
+    let hits = search_workspace_impl(&ws, "needle", &search_state, 0).unwrap();
     assert!(hits.iter().any(|h| h.rel_path == "sub/needle.md" && h.kind == "file"));
     assert!(hits.iter().any(|h| h.rel_path == ".hidden.md" && h.kind == "content"));
     assert!(hits.iter().any(|h| h.rel_path == "a.md" && h.line == Some(6)));
@@ -83,6 +84,67 @@ fn scan_and_search_only_markdown() {
             || h.rel_path.starts_with(".hidden/")
             || h.rel_path.contains("node_modules")
     }));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_cache_updates_and_per_file_limit() {
+    let dir = setup_workspace();
+    let ws = dir.to_string_lossy().to_string();
+    let root = dir.clone();
+
+    // 单文件最多返回 10 条命中。
+    let mut many = String::new();
+    for i in 1..=15 {
+        many.push_str(&format!("needle line {i}\n"));
+    }
+    let many_path = dir.join("many.md");
+    fs::write(&many_path, &many).unwrap();
+    let state = SearchState::default();
+    let hits = search_workspace_impl(&ws, "needle", &state, 0).unwrap();
+    assert_eq!(hits.len(), MAX_HITS_PER_FILE);
+    assert!(hits.iter().all(|hit| hit.line.is_some()));
+
+    // 模拟 watcher 的 modify 事件：缓存条目增量更新后应反映新内容。
+    fs::write(&many_path, "needle changed\nneedle second\n").unwrap();
+    update_search_cache_entries(
+        &state.cache,
+        &root,
+        &[many_path.to_string_lossy().to_string()],
+    );
+    let hits = search_workspace_impl(&ws, "needle", &state, 0).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].line, Some(1));
+    assert!(hits[0].snippet.contains("changed"));
+
+    // 模拟 watcher 的 remove 事件：条目被移除。
+    fs::remove_file(&many_path).unwrap();
+    update_search_cache_entries(
+        &state.cache,
+        &root,
+        &[many_path.to_string_lossy().to_string()],
+    );
+    let hits = search_workspace_impl(&ws, "needle", &state, 0).unwrap();
+    assert!(hits.is_empty());
+
+    // 超过 5MB 的 Markdown 文件不参与搜索。
+    let big_path = dir.join("big.md");
+    fs::write(&big_path, vec![b'a'; (MAX_SEARCHABLE_FILE_BYTES + 1) as usize]).unwrap();
+    update_search_cache_entries(
+        &state.cache,
+        &root,
+        &[big_path.to_string_lossy().to_string()],
+    );
+    let hits = search_workspace_impl(&ws, "aaa", &state, 0).unwrap();
+    assert!(hits.is_empty());
+
+    // 过期请求 ID 应立即提前结束并返回空结果。
+    fs::write(dir.join("note.md"), "fresh needle\n").unwrap();
+    let cancelled_state = SearchState::default();
+    cancelled_state.latest_request_id.store(2, Ordering::Relaxed);
+    let hits = search_workspace_impl(&ws, "needle", &cancelled_state, 1).unwrap();
+    assert!(hits.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }
