@@ -1,15 +1,25 @@
+<p align="center">
+  <img src="./public/sinote.svg" alt="Sinote 图标" width="96" height="96" />
+</p>
+
 <h1 align="center">Sinote</h1>
 
-<p align="center">思念，思考，思记。</p>
+<p align="center">
+  <strong>思念，思考，思记。</strong><br />
+  一款轻量、开源的 Markdown 笔记应用
+</p>
 
 <p align="center">
-  Sinote是一款开源的轻量Markdown笔记软件，基于Rust Tauri 2 + React + TypeScript 构建。
+  基于 Rust、Tauri 2、React 与 TypeScript 构建
 </p>
 
 <p align="center">
   <a href="https://github.com/the-shop/mitnc/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" />
   </a>
+  <img src="https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white" alt="Rust stable" />
+  <img src="https://img.shields.io/badge/Tauri-2-24C8D8?logo=tauri&logoColor=white" alt="Tauri 2" />
+  <img src="https://img.shields.io/badge/React-TypeScript-3178C6?logo=typescript&logoColor=white" alt="React and TypeScript" />
 </p>
 
 ## 开发与构建
