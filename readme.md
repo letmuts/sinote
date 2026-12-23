@@ -1,8 +1,7 @@
-<p align="center">
-  <img src="./public/sinote.svg" alt="Sinote 图标" width="96" height="96" />
-</p>
-
-<h1 align="center">Sinote</h1>
+<h1 align="center">
+  <img src="./public/sinote.svg" alt="" width="128" height="128" /><br />
+  Sinote
+</h1>
 
 <p align="center">
   <strong>思念，思考，思记。</strong><br />
