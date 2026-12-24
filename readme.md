@@ -22,6 +22,8 @@
 </p>
 
 - **当前项目处于beta阶段，功能尚未完善**
+## [下载安装](https://github.com/letmuts/sinote/releases)
+
 ## 开发与构建
 需要安装以下依赖：
 
