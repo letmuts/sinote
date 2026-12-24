@@ -21,6 +21,7 @@
   <img src="https://img.shields.io/badge/React-TypeScript-3178C6?logo=typescript&logoColor=white" alt="React and TypeScript" />
 </p>
 
+- **当前项目处于beta阶段，功能尚未完善**
 ## 开发与构建
 需要安装以下依赖：
 
