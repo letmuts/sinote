@@ -102,6 +102,8 @@ interface EditorProps {
   theme?: string;
   /** 编辑器首次挂载时定位到的行号（1 起始），用于模式切换后恢复浏览位置。 */
   initialLine?: number;
+  /** 是否显示行号（可在设置中切换）。 */
+  showLineNumbers?: boolean;
   onChange: (value: string) => void;
   /** 光标所在行变化回调（1 起始行号），用于联动大纲高亮与阅读进度。 */
   onCursorLine?: (line: number) => void;
@@ -143,6 +145,7 @@ const editorTheme = EditorView.theme({
   ".cm-content": {
     padding: "26px 32px 90px",
     caretColor: "var(--accent)",
+    fontWeight: "500",
   },
   ".cm-gutters": {
     backgroundColor: "var(--editor-bg)",
@@ -1523,6 +1526,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     documentPath = null,
     theme,
     initialLine = 1,
+    showLineNumbers = true,
     onChange,
     onCursorLine,
     onImageError,
@@ -1544,6 +1548,12 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     imageContextCompartmentRef.current = new Compartment();
   }
   const imageContextCompartment = imageContextCompartmentRef.current;
+  // 用于动态开启/关闭行号与行号栏高亮。
+  const lineNumbersCompartmentRef = useRef<Compartment | null>(null);
+  if (!lineNumbersCompartmentRef.current) {
+    lineNumbersCompartmentRef.current = new Compartment();
+  }
+  const lineNumbersCompartment = lineNumbersCompartmentRef.current;
   // 外部同步内容时置为 true，避免把程序化更新再次触发 onChange。
   const suppressRef = useRef(false);
   // 回调保存在 ref 中，使编辑器只需初始化一次仍能调用最新回调。
@@ -1602,8 +1612,9 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       doc: normalizedValue,
       selection: { anchor: startPos },
       extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
+        lineNumbersCompartment.of(
+          showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
+        ),
         highlightActiveLine(),
         history(),
         drawSelection(),
@@ -1697,6 +1708,17 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       ),
     });
   }, [liveCompartment, livePreview]);
+
+  // 设置中切换行号显示时，动态重配置行号扩展（不重建编辑器，保留内容与选区）。
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: lineNumbersCompartment.reconfigure(
+        showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : [],
+      ),
+    });
+  }, [lineNumbersCompartment, showLineNumbers]);
 
   // 工作区或当前笔记变化时更新渲染上下文，触发实时模式图片/扩展重新解析。
   useEffect(() => {

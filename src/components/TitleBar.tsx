@@ -1,10 +1,46 @@
 /**
- * 顶部栏组件。
- * 按开发书要求只显示：Sinote 品牌名、“文件”按钮、“设置”按钮与搜索栏。
+ * 顶部栏组件（自绘窗口标题栏）。
+ * 左侧显示应用图标与 Sinote 标识，其右侧依次为“文件”按钮、“设置”按钮与搜索栏，
+ * 最右侧为窗口最小化、最大化/还原与关闭按钮。
  */
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { SearchHit } from "../types";
 import { SearchIcon } from "./Icons";
+
+/** 标题栏窗口控制按钮图标：最小化。 */
+function MinimizeIcon() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+      <path d="M0 5h10" stroke="currentColor" strokeWidth="1" />
+    </svg>
+  );
+}
+
+/** 标题栏窗口控制按钮图标：最大化 / 还原。 */
+function MaximizeIcon({ restore }: { restore: boolean }) {
+  return (
+    <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1">
+      {restore ? (
+        <>
+          <rect x="2" y="0.5" width="7.5" height="7.5" />
+          <path d="M0.5 2.5v7h7" />
+        </>
+      ) : (
+        <rect x="0.5" y="0.5" width="9" height="9" />
+      )}
+    </svg>
+  );
+}
+
+/** 标题栏窗口控制按钮图标：关闭。 */
+function CloseWindowIcon() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" stroke="currentColor" strokeWidth="1">
+      <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />
+    </svg>
+  );
+}
 
 /** “文件”下拉菜单可触发的动作类型。 */
 export type FileAction =
@@ -95,6 +131,35 @@ export function TitleBar({
   onFileAction,
   onOpenSettings,
 }: TitleBarProps) {
+  // 跟踪窗口最大化状态，用于切换最大化/还原按钮图标。
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    const appWindow = getCurrentWindow();
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const refreshMaximized = () => {
+      appWindow
+        .isMaximized()
+        .then((value) => {
+          if (!cancelled) setMaximized(value);
+        })
+        .catch(() => undefined);
+    };
+    refreshMaximized();
+    appWindow
+      .onResized(refreshMaximized)
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   // 按文件路径分组，保留后端返回的原始顺序。
   const groups = useMemo<SearchGroup[]>(() => {
     const map = new Map<string, SearchGroup>();
@@ -125,8 +190,20 @@ export function TitleBar({
   };
 
   return (
-    <header className="titlebar">
-      <div className="brand">Sinote</div>
+    <header className="titlebar" data-tauri-drag-region>
+      {/* 应用图标与名称：带图标展示，同时作为窗口拖拽区域 */}
+      <div className="titlebar-brand" data-tauri-drag-region>
+        <img
+          className="titlebar-app-icon"
+          src="/logo/app.png"
+          alt=""
+          draggable={false}
+          data-tauri-drag-region
+        />
+        <span className="titlebar-brand-name" data-tauri-drag-region>
+          Sinote
+        </span>
+      </div>
 
       {/* 文件菜单：点击外部遮罩关闭，菜单项回调交给 App 处理 */}
       <div className="titlebar-menu">
@@ -260,6 +337,43 @@ export function TitleBar({
             )}
           </div>
         )}
+      </div>
+
+      {/* 自绘窗口控制按钮（原系统标题栏已隐藏） */}
+      <div className="window-controls">
+        <button
+          type="button"
+          className="window-control"
+          aria-label="最小化"
+          title="最小化"
+          onClick={() => {
+            void getCurrentWindow().minimize().catch(() => undefined);
+          }}
+        >
+          <MinimizeIcon />
+        </button>
+        <button
+          type="button"
+          className="window-control"
+          aria-label={maximized ? "还原" : "最大化"}
+          title={maximized ? "还原" : "最大化"}
+          onClick={() => {
+            void getCurrentWindow().toggleMaximize().catch(() => undefined);
+          }}
+        >
+          <MaximizeIcon restore={maximized} />
+        </button>
+        <button
+          type="button"
+          className="window-control window-control-close"
+          aria-label="关闭"
+          title="关闭"
+          onClick={() => {
+            void getCurrentWindow().close().catch(() => undefined);
+          }}
+        >
+          <CloseWindowIcon />
+        </button>
       </div>
     </header>
   );

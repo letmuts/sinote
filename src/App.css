@@ -5,7 +5,7 @@
    ========================================================================== */
 
 :root {
-  --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  --font-sans: "Roboto Variable", "Roboto", "Noto Sans SC Variable", "Source Han Sans SC", "Source Han Sans CN", "Noto Sans SC", "思源黑体", "Segoe UI", "Microsoft YaHei", sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace;
 
   --bg: #f2f4f7;
@@ -58,9 +58,9 @@
   font-size: 14px;
   line-height: 1.5;
   font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  text-rendering: auto;
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
 }
 
 /* 深色主题变量：由 index 中 data-theme="dark" 触发 */
@@ -187,19 +187,63 @@ button:focus-visible {
   height: 44px;
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 12px;
+  gap: 10px;
+  padding: 0 0 0 14px;
   background: var(--panel-bg);
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
 
-.brand {
-  margin-right: 10px;
-  font-size: 16px;
+.titlebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 4px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.titlebar-app-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.titlebar-brand-name {
+  font-size: 17px;
   font-weight: 700;
   letter-spacing: 0.2px;
+}
+
+.window-controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-self: stretch;
+  margin-left: auto;
+}
+
+.window-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
   color: var(--text-primary);
+  cursor: pointer;
+}
+
+.window-control:hover {
+  background: var(--hover);
+}
+
+.window-control-close:hover {
+  background: #e81123;
+  color: #ffffff;
 }
 
 .topbar-button {
@@ -303,9 +347,10 @@ button:focus-visible {
 
 .search-box {
   position: relative;
-  flex: 1 1 auto;
-  max-width: 560px;
-  margin-left: 6px;
+  flex: 0 1 300px;
+  max-width: 300px;
+  min-width: 120px;
+  margin-left: 2px;
 }
 
 .search-icon {
@@ -712,41 +757,145 @@ button:focus-visible {
   background: var(--editor-bg);
 }
 
-.editor-header {
-  flex: 0 0 38px;
-  height: 38px;
+.editor-tabbar {
+  flex: 0 0 44px;
+  height: 44px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 0 12px;
+  align-items: stretch;
+  gap: 8px;
+  padding: 0 12px 0 8px;
   border-bottom: 1px solid var(--border);
-  background: var(--panel-bg);
+  background: var(--sidebar-bg);
 }
 
-.file-title {
+.editor-tabs-scroll {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding-top: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.editor-tabs-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+
+.editor-tab {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
+  max-width: 190px;
+  height: 35px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 7px 7px 0 0;
   color: var(--text-muted);
-  font-size: 12px;
+  background: transparent;
 }
 
-.file-title-icon {
+.editor-tab:hover {
+  background: var(--hover);
+  color: var(--text-primary);
+}
+
+.editor-tab.active {
+  background: var(--editor-bg);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
+
+.editor-tab-button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 10px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.editor-tab-icon {
   display: inline-flex;
+  flex: 0 0 auto;
   color: var(--text-faint);
 }
 
-.file-title-name {
+.editor-tab.active .editor-tab-icon {
+  color: var(--accent);
+}
+
+.editor-tab-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.editor-tab-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  opacity: 0.65;
+}
+
+.editor-tab:hover .editor-tab-close,
+.editor-tab.active .editor-tab-close {
+  opacity: 1;
+}
+
+.editor-tab-close:hover {
+  background: var(--hover);
   color: var(--text-primary);
-  font-weight: 500;
+}
+
+.editor-tab-add {
+  flex: 0 0 auto;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.editor-tab-add:hover {
+  background: var(--hover);
+  color: var(--text-primary);
+}
+
+/* 视图切换开关左侧预留空位，供后续扩展组件使用 */
+.editor-tabbar-slot {
+  flex: 1 1 80px;
+  min-width: 16px;
 }
 
 .mode-switch {
+  align-self: center;
   flex: 0 0 auto;
   display: flex;
   gap: 1px;
@@ -784,6 +933,60 @@ button:focus-visible {
   display: flex;
 }
 
+/* ---------------- 空白标签页 ---------------- */
+
+.blank-tab-view {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: var(--editor-bg);
+}
+
+.blank-tab-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 30px 42px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 14px;
+  background: var(--panel-bg);
+  box-shadow: var(--shadow-sm);
+}
+
+.blank-tab-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.blank-tab-hint {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.blank-tab-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 190px;
+  margin-top: 16px;
+}
+
+.blank-tab-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.blank-tab-action-icon {
+  display: inline-flex;
+}
+
 .editor-pane {
   flex: 1 1 50%;
   min-width: 0;
@@ -806,6 +1009,11 @@ button:focus-visible {
 .editor-container .cm-editor {
   width: 100%;
   height: 100%;
+}
+
+/* 实时模式正文使用与预览一致的中英文字体（代码块/行内代码仍由各自规则使用等宽字体） */
+.editor-body.mode-live .cm-scroller {
+  font-family: var(--font-sans);
 }
 
 .editor-split-divider {
@@ -1070,6 +1278,7 @@ button:focus-visible {
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: var(--editor-font-size);
+  font-weight: 500;
   line-height: 1.8;
   word-wrap: break-word;
 }
@@ -1851,7 +2060,7 @@ button:focus-visible {
 }
 
 .settings-panel {
-  max-width: 560px;
+  max-width: 680px;
   padding: 0;
   overflow: hidden;
 }
@@ -1868,8 +2077,89 @@ button:focus-visible {
   margin-bottom: 0;
 }
 
+.settings-layout {
+  display: flex;
+  min-height: 300px;
+  max-height: min(72vh, 580px);
+}
+
+.settings-nav {
+  flex: 0 0 124px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 8px;
+  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
+}
+
+.settings-nav-item {
+  padding: 8px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-nav-item:hover {
+  background: var(--hover);
+  color: var(--text-primary);
+}
+
+.settings-nav-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.settings-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-y: auto;
+}
+
 .settings-body {
   padding: 0 18px;
+}
+
+.settings-about {
+  padding: 18px 22px;
+}
+
+.settings-about-status {
+  padding: 16px 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.settings-about-error {
+  color: #d92d20;
+}
+
+:root[data-theme="dark"] .settings-about-error {
+  color: #fda29b;
+}
+
+.settings-about-body {
+  padding: 0;
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.settings-about-body h1 {
+  margin-top: 0;
+  font-size: 1.5em;
+}
+
+.settings-about-body h2 {
+  font-size: 1.2em;
+}
+
+.settings-about-body h3 {
+  font-size: 1.05em;
 }
 
 .settings-row {

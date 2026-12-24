@@ -16,6 +16,8 @@
     "@codemirror/language-data": "^6.5.2",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.3",
+    "@fontsource-variable/noto-sans-sc": "^5.3.2",
+    "@fontsource-variable/roboto": "^5.3.1",
     "@lezer/common": "^1.5.7",
     "@lezer/highlight": "^1.2.5",
     "@lezer/markdown": "^1.8.3",

@@ -52,6 +52,8 @@ export interface AppConfig {
   editorMode: EditorMode;
   /** 是否开启自动保存。 */
   autoSave: boolean;
+  /** 是否显示编辑器行号。 */
+  showLineNumbers: boolean;
   /** 左栏宽度（px）。 */
   leftWidth: number;
   /** 右栏宽度（px）。 */
@@ -69,6 +71,16 @@ export interface WorkspaceConfig {
   expandedDirs: string[];
   /** 各 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。 */
   readingProgress: Record<string, number>;
+  /** 各 Markdown 文件绑定的视图模式：键为文件绝对路径，值为编辑模式。 */
+  fileViewModes: Record<string, EditorMode>;
+}
+
+/** 编辑器多标签页：path 为 null 表示尚未打开文件的空白标签页。 */
+export interface EditorTab {
+  /** 标签页唯一标识。 */
+  id: string;
+  /** 标签页对应的 Markdown 文件绝对路径；空白标签页为 null。 */
+  path: string | null;
 }
 
 /**

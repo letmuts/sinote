@@ -210,6 +210,7 @@ fn config_defaults_are_owned_by_backend() {
     assert_eq!(default_app.font_size, 15);
     assert_eq!(default_app.editor_mode, "live");
     assert!(default_app.auto_save);
+    assert!(default_app.show_line_numbers);
     assert_eq!(default_app.left_width, 240.0);
     assert_eq!(default_app.right_width, 220.0);
 
@@ -220,6 +221,7 @@ fn config_defaults_are_owned_by_backend() {
         font_size: 0,
         editor_mode: "unknown".to_string(),
         auto_save: false,
+        show_line_numbers: false,
         left_width: -10.0,
         right_width: f64::NAN,
     }
@@ -236,10 +238,16 @@ fn config_defaults_are_owned_by_backend() {
         last_file: Some(String::new()),
         expanded_dirs: Vec::new(),
         reading_progress: BTreeMap::from([("a.md".to_string(), 0)]),
+        file_view_modes: BTreeMap::from([
+            ("a.md".to_string(), "invalid".to_string()),
+            ("b.md".to_string(), "split".to_string()),
+        ]),
     }
     .normalized();
     assert!(workspace.last_file.is_none());
     assert_eq!(workspace.reading_progress.get("a.md"), Some(&1));
+    assert!(!workspace.file_view_modes.contains_key("a.md"));
+    assert_eq!(workspace.file_view_modes.get("b.md").map(String::as_str), Some("split"));
 }
 
 #[test]
@@ -305,6 +313,7 @@ fn config_toml_roundtrip_and_comments() {
         font_size: 17,
         editor_mode: "split".to_string(),
         auto_save: false,
+        show_line_numbers: false,
         left_width: 300.0,
         right_width: 180.5,
     };
@@ -318,6 +327,7 @@ fn config_toml_roundtrip_and_comments() {
     assert_eq!(parsed_app.font_size, app.font_size);
     assert_eq!(parsed_app.editor_mode, app.editor_mode);
     assert_eq!(parsed_app.auto_save, app.auto_save);
+    assert_eq!(parsed_app.show_line_numbers, app.show_line_numbers);
     assert_eq!(parsed_app.left_width, app.left_width);
     assert_eq!(parsed_app.right_width, app.right_width);
 
@@ -339,14 +349,20 @@ fn config_toml_roundtrip_and_comments() {
             ("D:\\笔记\\工作区\\a.md".to_string(), 40usize),
             ("D:\\笔记\\工作区\\b.md".to_string(), 1usize),
         ]),
+        file_view_modes: BTreeMap::from([
+            ("D:\\笔记\\工作区\\a.md".to_string(), "split".to_string()),
+            ("D:\\笔记\\工作区\\b.md".to_string(), "preview".to_string()),
+        ]),
     };
     let workspace_text = serialize_workspace_config_toml(&workspace);
     assert!(workspace_text.contains("# 文件树中已展开的文件夹路径列表"));
     assert!(workspace_text.contains("# 每个 Markdown 文件的浏览进度"));
+    assert!(workspace_text.contains("# 每个 Markdown 文件绑定的视图模式"));
     let parsed_workspace = parse_workspace_config_toml(&workspace_text).unwrap();
     assert_eq!(parsed_workspace.last_file, workspace.last_file);
     assert_eq!(parsed_workspace.expanded_dirs, workspace.expanded_dirs);
     assert_eq!(parsed_workspace.reading_progress, workspace.reading_progress);
+    assert_eq!(parsed_workspace.file_view_modes, workspace.file_view_modes);
 
     // 空工作区配置中注释掉的 lastFile 同样解析为 None。
     let default_workspace_text = serialize_workspace_config_toml(&WorkspaceConfig::default());

@@ -22,9 +22,10 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import "./App.css";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
 import { Dialog } from "./components/Dialog";
+import { BlankTabView } from "./components/BlankTabView";
 import { Editor } from "./components/Editor";
-import { EditorHeader } from "./components/EditorHeader";
 import { MarkdownPreview } from "./components/MarkdownPreview";
+import { TabBar } from "./components/TabBar";
 import { FileTree } from "./components/FileTree";
 import { FileIcon, FolderPlusIcon, PlusIcon, RefreshIcon } from "./components/Icons";
 import { Outline } from "./components/Outline";
@@ -68,6 +69,14 @@ export default function App() {
     loadingFile,
     saveCurrent,
     openFile,
+    tabs,
+    activeTabId,
+    activeTab,
+    activateTab,
+    addBlankTab,
+    closeTab,
+    editorMode,
+    handleEditorModeChange,
     outline,
     previewHtml,
     wordCount,
@@ -137,7 +146,7 @@ export default function App() {
     const container = previewRef.current;
     if (!container) return;
     applySearchHighlight(container, searchQuery);
-  }, [previewHtml, searchQuery, config?.editorMode, previewRef]);
+  }, [previewHtml, searchQuery, editorMode, previewRef]);
 
   const startResize = usePanelResize({ configRef, updateConfig });
 
@@ -276,7 +285,6 @@ export default function App() {
 
   // ---------- 布局派生展示数据 ----------
   const workspaceName = basename(workspace);
-  const currentFileName = currentPath ? basename(currentPath) : "";
   const currentRelPath = currentPath ? relativeDisplay(workspace, currentPath) : "";
 
   return (
@@ -363,59 +371,68 @@ export default function App() {
           onPointerDown={(event) => startResize("left", event)}
         />
 
-        {/* 中间栏：有打开文档时显示编辑器/预览，否则显示空状态引导 */}
+        {/* 中间栏：多标签栏固定在顶部，下方根据当前标签页显示编辑器/预览或空白标签页 */}
         <section className="panel editor-panel">
+          <TabBar
+            tabs={tabs}
+            activeTabId={activeTabId}
+            onActivateTab={(tabId) => void activateTab(tabId)}
+            onCloseTab={(tabId) => void closeTab(tabId)}
+            onAddTab={() => void addBlankTab()}
+            editorMode={editorMode}
+            onModeChange={handleEditorModeChange}
+            showModeSwitch={!!currentPath}
+          />
           {currentPath ? (
-            <>
-              <EditorHeader
-                fileName={currentFileName}
-                relPath={currentRelPath}
-                mode={config.editorMode}
-                onModeChange={(mode) => updateConfig({ editorMode: mode })}
-              />
-              {/* 根据编辑模式渲染编辑区、分栏分隔线与预览区 */}
-              <div className={`editor-body mode-${config.editorMode}`}>
-                {loadingFile && <div className="editor-loading">正在打开…</div>}
-                {config.editorMode !== "preview" && (
-                  <div className="editor-pane">
-                    <Editor
-                      ref={editorRef}
-                      value={content}
-                      livePreview={config.editorMode === "live"}
-                      workspace={workspace}
-                      documentPath={currentPath}
-                      theme={config.theme}
-                      initialLine={workspaceConfig?.readingProgress[currentPath] ?? 1}
-                      onChange={handleContentChange}
-                      onCursorLine={handleCursorLine}
-                      onImageError={(message) => showToast(message, "error")}
-                      onOpenWiki={(page, heading) => {
-                        void handleOpenWiki(page, heading);
-                      }}
+            /* 根据当前文件绑定的编辑模式渲染编辑区、分栏分隔线与预览区 */
+            <div className={`editor-body mode-${editorMode}`}>
+              {loadingFile && <div className="editor-loading">正在打开…</div>}
+              {editorMode !== "preview" && (
+                <div className="editor-pane">
+                  <Editor
+                    ref={editorRef}
+                    value={content}
+                    livePreview={editorMode === "live"}
+                    showLineNumbers={config.showLineNumbers}
+                    workspace={workspace}
+                    documentPath={currentPath}
+                    theme={config.theme}
+                    initialLine={workspaceConfig?.readingProgress[currentPath] ?? 1}
+                    onChange={handleContentChange}
+                    onCursorLine={handleCursorLine}
+                    onImageError={(message) => showToast(message, "error")}
+                    onOpenWiki={(page, heading) => {
+                      void handleOpenWiki(page, heading);
+                    }}
+                  />
+                </div>
+              )}
+              {editorMode === "split" && <div className="editor-split-divider" />}
+              {(editorMode === "split" || editorMode === "preview") && (
+                <div
+                  className="preview-pane preview-scroll"
+                  ref={previewRef}
+                  onScroll={handlePreviewScroll}
+                >
+                  {content.trim() ? (
+                    <MarkdownPreview
+                      className="markdown-body"
+                      html={previewHtml}
+                      context={markdownContext}
+                      actions={markdownActions}
                     />
-                  </div>
-                )}
-                {config.editorMode === "split" && <div className="editor-split-divider" />}
-                {(config.editorMode === "split" || config.editorMode === "preview") && (
-                  <div
-                    className="preview-pane preview-scroll"
-                    ref={previewRef}
-                    onScroll={handlePreviewScroll}
-                  >
-                    {content.trim() ? (
-                      <MarkdownPreview
-                        className="markdown-body"
-                        html={previewHtml}
-                        context={markdownContext}
-                        actions={markdownActions}
-                      />
-                    ) : (
-                      <div className="preview-placeholder">空白笔记</div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </>
+                  ) : (
+                    <div className="preview-placeholder">空白笔记</div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : activeTab && activeTab.path === null ? (
+            <BlankTabView
+              onSwitchWorkspace={() => void chooseWorkspace()}
+              onNewFolder={() => promptNewFolder(workspace)}
+              onNewNote={() => promptNewNote(workspace, true)}
+            />
           ) : (
             <div className="editor-empty">
               <div className="editor-empty-icon">
@@ -426,7 +443,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => promptNewNote(workspace)}
+                onClick={() => promptNewNote(getActiveDirectory())}
               >
                 新建笔记
               </button>

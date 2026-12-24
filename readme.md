@@ -43,6 +43,7 @@ npm install -g pnpm
 构建：
 
 ```bash
+pnpm install
 pnpm tauri build
 ```
 ## 特性

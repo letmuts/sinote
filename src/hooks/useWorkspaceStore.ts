@@ -39,6 +39,8 @@ import { treeHasFile } from "../lib/tree";
 import { countWords } from "../lib/wordCount";
 import type {
   AppConfig,
+  EditorMode,
+  EditorTab,
   OutlineItem,
   SaveStatus,
   TreeNode,
@@ -115,6 +117,10 @@ export function useWorkspaceStore({
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("saved");
   const [loadingFile, setLoadingFile] = useState(false);
 
+  // ---------- 多标签页状态 ----------
+  const [tabs, setTabs] = useState<EditorTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+
   // ---------- 大纲高亮与通用对话框 ----------
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -128,6 +134,9 @@ export function useWorkspaceStore({
   const savedContentRef = useRef("");
   const expandedRef = useRef<Set<string>>(new Set());
   const dialogRef = useRef<DialogState | null>(null);
+  const tabsRef = useRef<EditorTab[]>([]);
+  const activeTabIdRef = useRef<string | null>(null);
+  const tabSeqRef = useRef(0);
 
   // 编辑器、预览区与大纲的 DOM/命令式引用。
   const editorRef = useRef<EditorHandle | null>(null);
@@ -145,8 +154,10 @@ export function useWorkspaceStore({
   const externalPromptPathRef = useRef<string | null>(null);
   /** 打开文件请求序号，避免快速切换文件时旧结果覆盖新文件。 */
   const openSeqRef = useRef(0);
-  /** 上一次生效的编辑模式，用于在模式切换时恢复预览滚动位置。 */
-  const lastEditorModeRef = useRef<string | null>(null);
+  /** 当前文件绑定视图模式的即时引用，供异步回调读取。 */
+  const editorModeRef = useRef<EditorMode>("live");
+  /** 上一次生效的“文件路径 + 视图模式”，用于仅在模式切换时恢复阅读位置。 */
+  const lastEditorViewRef = useRef<{ path: string | null; mode: EditorMode } | null>(null);
 
   // 注意：上述 ref 作为异步回调与事件监听的即时数据源，均在与对应 state
   // 同步更新的业务逻辑中显式写入（state updater 内不写 ref，渲染阶段也不覆盖 ref），
@@ -156,6 +167,47 @@ export function useWorkspaceStore({
   const setDialogState = useCallback((next: DialogState | null) => {
     dialogRef.current = next;
     setDialog(next);
+  }, []);
+
+  /** 清空当前文档相关状态（保留工作区与标签页列表），用于切换到空白标签页或关闭全部标签页。 */
+  const resetDocumentState = useCallback(() => {
+    openSeqRef.current += 1;
+    if (pendingJumpTimerRef.current !== null) {
+      window.clearTimeout(pendingJumpTimerRef.current);
+      pendingJumpTimerRef.current = null;
+    }
+    suppressProgressRef.current = false;
+    currentLineRef.current = 1;
+    currentPathRef.current = null;
+    contentRef.current = "";
+    savedContentRef.current = "";
+    setCurrentPath(null);
+    setContent("");
+    setSavedContent("");
+    setSaveStatus("saved");
+    setActiveHeadingId(null);
+    setLoadingFile(false);
+  }, []);
+
+  // 当前文件的视图模式：按文件路径从工作区配置读取，未配置时回退到主程序默认模式。
+  // 空白标签页或无打开文件时仅使用默认模式，但不会写回工作区配置。
+  const editorMode: EditorMode = currentPath
+    ? (workspaceConfig?.fileViewModes?.[currentPath] ?? config?.editorMode ?? "live")
+    : (config?.editorMode ?? "live");
+  editorModeRef.current = editorMode;
+
+  /** 切换当前文件绑定的视图模式并写入工作区配置（不同文件相互独立）。 */
+  const handleEditorModeChange = useCallback((mode: EditorMode) => {
+    const path = currentPathRef.current;
+    const prevConfig = workspaceConfigRef.current;
+    if (!path || !prevConfig) return;
+    if (prevConfig.fileViewModes?.[path] === mode) return;
+    const nextConfig: WorkspaceConfig = {
+      ...prevConfig,
+      fileViewModes: { ...(prevConfig.fileViewModes ?? {}), [path]: mode },
+    };
+    workspaceConfigRef.current = nextConfig;
+    setWorkspaceConfig(nextConfig);
   }, []);
 
   // ---------- 派生数据：大纲、预览 HTML、字数统计 ----------
@@ -381,7 +433,12 @@ export function useWorkspaceStore({
    * 跳转优先级：显式传入的 `line`（如搜索结果）> 该文件已保存的浏览进度 > 第 1 行。
    */
   const openFile = useCallback(
-    async (path: string, line: number | null = null, matchText: string | null = null) => {
+    async (
+      path: string,
+      line: number | null = null,
+      matchText: string | null = null,
+      options?: { reuseBlankTab?: boolean },
+    ) => {
       const ws = workspaceRef.current;
       if (!ws) return;
       // 切换文件前记录旧文档的浏览进度，确保不丢失。
@@ -408,6 +465,29 @@ export function useWorkspaceStore({
           window.clearTimeout(pendingJumpTimerRef.current);
           pendingJumpTimerRef.current = null;
         }
+        // 标签页逻辑：同一路径只保留一个标签页；已存在则切换，不存在则新建。
+        const existingTab = tabsRef.current.find((tab) => tab.path === path);
+        let targetTabId = existingTab?.id;
+        if (!targetTabId) {
+          const activeTab = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current);
+          if (options?.reuseBlankTab && activeTab && activeTab.path === null) {
+            // 从空白标签页直接新建/打开文件时，复用当前空白标签页。
+            targetTabId = activeTab.id;
+            const nextTabs = tabsRef.current.map((tab) =>
+              tab.id === activeTab.id ? { ...tab, path } : tab,
+            );
+            tabsRef.current = nextTabs;
+            setTabs(nextTabs);
+          } else {
+            targetTabId = `tab-${++tabSeqRef.current}`;
+            const nextTabs = [...tabsRef.current, { id: targetTabId, path }];
+            tabsRef.current = nextTabs;
+            setTabs(nextTabs);
+          }
+        }
+        activeTabIdRef.current = targetTabId;
+        setActiveTabId(targetTabId);
+
         // 内容同步到编辑器时会先触发光标回到第 1 行，这里暂时屏蔽进度写入。
         suppressProgressRef.current = true;
         currentLineRef.current = targetLine;
@@ -426,7 +506,7 @@ export function useWorkspaceStore({
         pendingJumpTimerRef.current = window.setTimeout(() => {
           pendingJumpTimerRef.current = null;
           if (seq !== openSeqRef.current) return;
-          if (configRef.current?.editorMode === "preview") {
+          if (editorModeRef.current === "preview") {
             if (targetLine > 1) scrollPreviewToLine(targetLine);
           } else if (line && line > 0 && matchText) {
             const selected = editorRef.current?.selectTextInLine(targetLine, matchText);
@@ -456,6 +536,115 @@ export function useWorkspaceStore({
     ],
   );
 
+  /** 切换标签页：文件标签页读取并激活对应文件；空白标签页清空当前文档视图。 */
+  const activateTab = useCallback(
+    async (tabId: string) => {
+      if (tabId === activeTabIdRef.current) return;
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (!tab) return;
+      if (tab.path) {
+        await openFile(tab.path);
+        return;
+      }
+      // 切到空白标签页前先保存旧文档的浏览进度与未保存内容。
+      const previousPath = currentPathRef.current;
+      if (previousPath) {
+        saveProgress(previousPath, currentLineRef.current);
+        if (contentRef.current !== savedContentRef.current) {
+          const ok = await saveCurrent();
+          if (!ok) return;
+        }
+      }
+      resetDocumentState();
+      activeTabIdRef.current = tabId;
+      setActiveTabId(tabId);
+      updateWorkspaceConfig({ lastFile: null });
+    },
+    [
+      openFile,
+      resetDocumentState,
+      saveCurrent,
+      saveProgress,
+      updateWorkspaceConfig,
+    ],
+  );
+
+  /** 在当前标签页列表末尾新建空白标签页并切换过去。 */
+  const addBlankTab = useCallback(async () => {
+    const previousPath = currentPathRef.current;
+    if (previousPath) {
+      saveProgress(previousPath, currentLineRef.current);
+      if (contentRef.current !== savedContentRef.current) {
+        const ok = await saveCurrent();
+        if (!ok) return;
+      }
+    }
+    const id = `tab-${++tabSeqRef.current}`;
+    const nextTabs: EditorTab[] = [...tabsRef.current, { id, path: null }];
+    tabsRef.current = nextTabs;
+    setTabs(nextTabs);
+    resetDocumentState();
+    activeTabIdRef.current = id;
+    setActiveTabId(id);
+    updateWorkspaceConfig({ lastFile: null });
+  }, [resetDocumentState, saveCurrent, saveProgress, updateWorkspaceConfig]);
+
+  /**
+   * 关闭指定标签页：
+   * - 关闭当前文件标签页前保存阅读进度与未保存内容；
+   * - 关闭当前标签页后自动切换到相邻标签页（优先右侧，否则左侧）；
+   * - 关闭最后一个标签页后清空文档视图。
+   */
+  const closeTab = useCallback(
+    async (tabId: string) => {
+      const index = tabsRef.current.findIndex((tab) => tab.id === tabId);
+      if (index < 0) return;
+      const closing = tabsRef.current[index];
+      const isActive = activeTabIdRef.current === tabId;
+      if (isActive && closing.path) {
+        saveProgress(closing.path, currentLineRef.current);
+        if (contentRef.current !== savedContentRef.current) {
+          const ok = await saveCurrent();
+          if (!ok) return;
+        }
+      }
+      if (!isActive) {
+        const remaining = tabsRef.current.filter((tab) => tab.id !== tabId);
+        tabsRef.current = remaining;
+        setTabs(remaining);
+        return;
+      }
+
+      const remaining = tabsRef.current.filter((tab) => tab.id !== tabId);
+      const nextTab =
+        remaining.length > 0 ? remaining[Math.min(index, remaining.length - 1)] : null;
+      tabsRef.current = remaining;
+      setTabs(remaining);
+      if (!nextTab) {
+        resetDocumentState();
+        activeTabIdRef.current = null;
+        setActiveTabId(null);
+        updateWorkspaceConfig({ lastFile: null });
+        return;
+      }
+      if (nextTab.path) {
+        await openFile(nextTab.path);
+      } else {
+        resetDocumentState();
+        activeTabIdRef.current = nextTab.id;
+        setActiveTabId(nextTab.id);
+        updateWorkspaceConfig({ lastFile: null });
+      }
+    },
+    [
+      openFile,
+      resetDocumentState,
+      saveCurrent,
+      saveProgress,
+      updateWorkspaceConfig,
+    ],
+  );
+
   /**
    * 将磁盘上的最新内容应用到当前编辑器：
    * 保留当前浏览行、不触发自动保存，并更新保存状态为已保存。
@@ -479,14 +668,14 @@ export function useWorkspaceStore({
           suppressProgressRef.current = false;
           return;
         }
-        if (configRef.current?.editorMode !== "preview") {
+        if (editorModeRef.current !== "preview") {
           editorRef.current?.jumpToLine(line);
         }
         saveProgress(path, currentLineRef.current);
         suppressProgressRef.current = false;
       }, 60);
     },
-    [configRef, saveProgress],
+    [saveProgress],
   );
 
   /**
@@ -574,6 +763,11 @@ export function useWorkspaceStore({
         currentPathRef.current = null;
         contentRef.current = "";
         savedContentRef.current = "";
+        tabsRef.current = [];
+        activeTabIdRef.current = null;
+        lastEditorViewRef.current = null;
+        setTabs([]);
+        setActiveTabId(null);
         const expandedSet = new Set(wc.expandedDirs);
         expandedRef.current = expandedSet;
         setWorkspace(workspacePath);
@@ -661,6 +855,11 @@ export function useWorkspaceStore({
       currentPathRef.current = null;
       contentRef.current = "";
       savedContentRef.current = "";
+      tabsRef.current = [];
+      activeTabIdRef.current = null;
+      lastEditorViewRef.current = null;
+      setTabs([]);
+      setActiveTabId(null);
       const expandedSet = new Set(wc.expandedDirs);
       expandedRef.current = expandedSet;
       setWorkspace(ws);
@@ -720,7 +919,7 @@ export function useWorkspaceStore({
       if (!suppressProgressRef.current && path) {
         saveProgress(path, line);
       }
-      if (configRef.current?.editorMode === "preview") return;
+      if (editorModeRef.current === "preview") return;
       const items = outlineRef.current;
       const sourceLine = line - 1;
       let current: OutlineItem | null = null;
@@ -768,7 +967,7 @@ export function useWorkspaceStore({
       currentLineRef.current = item.line + 1;
       const path = currentPathRef.current;
       if (path) saveProgress(path, item.line + 1);
-      const mode = configRef.current?.editorMode;
+      const mode = editorModeRef.current;
       if (mode && mode !== "preview") {
         editorRef.current?.jumpToLine(item.line + 1);
       }
@@ -788,18 +987,21 @@ export function useWorkspaceStore({
    * - 从预览返回编辑/实时：等待编辑器挂载后定位到当前行。
    */
   useEffect(() => {
-    const mode = config?.editorMode;
-    if (!mode) return;
-    const prevMode = lastEditorModeRef.current;
-    lastEditorModeRef.current = mode;
-    if (prevMode === null || prevMode === mode) return undefined;
+    const mode = editorMode;
+    const path = currentPath;
+    const prevView = lastEditorViewRef.current;
+    lastEditorViewRef.current = { path, mode };
+    // 仅当同一文件内切换视图模式时恢复阅读位置；切换标签页/文件由 openFile 负责定位。
+    if (!path || !prevView || prevView.path !== path || prevView.mode === mode) {
+      return undefined;
+    }
+    const prevMode = prevView.mode;
 
     const wasPreview = prevMode === "preview" || prevMode === "split";
     const isPreview = mode === "preview" || mode === "split";
     if (wasPreview === isPreview) return undefined;
 
     const line = Math.max(1, currentLineRef.current);
-    const path = currentPathRef.current;
     suppressProgressRef.current = true;
 
     const timer = window.setTimeout(() => {
@@ -822,7 +1024,7 @@ export function useWorkspaceStore({
       window.clearTimeout(timer);
       suppressProgressRef.current = false;
     };
-  }, [config?.editorMode, saveProgress, scrollPreviewToLine]);
+  }, [currentPath, editorMode, saveProgress, scrollPreviewToLine]);
 
   /**
    * 切换指定行任务复选框：
@@ -958,9 +1160,12 @@ export function useWorkspaceStore({
     externalPromptPathRef.current = null;
   }, [setDialogState]);
 
-  /** 弹出“新建笔记”输入框，创建后刷新文件树并打开新文件。 */
+  /**
+   * 弹出“新建笔记”输入框，创建后刷新文件树并打开新文件。
+   * @param reuseBlankTab 是否复用当前空白标签页（从空白标签页按钮新建时使用）。
+   */
   const promptNewNote = useCallback(
-    (parentDir: string) => {
+    (parentDir: string, reuseBlankTab = false) => {
       const ws = workspaceRef.current;
       if (!ws) return;
       const parent = parentDir || ws;
@@ -980,7 +1185,7 @@ export function useWorkspaceStore({
           });
           await refreshTree();
           expandAncestors(newPath, activeWs);
-          await openFile(newPath);
+          await openFile(newPath, null, null, { reuseBlankTab });
         },
       });
     },
@@ -1043,21 +1248,49 @@ export function useWorkspaceStore({
             setCurrentPath(newCurrent);
             updateWorkspaceConfig({ lastFile: newCurrent });
           }
-          // 同步迁移被重命名文件/文件夹下所有文件的浏览进度键。
+          // 同步更新标签页中受重命名影响的文件路径。
+          const prevTabs = tabsRef.current;
+          let tabsChanged = false;
+          const nextTabs = prevTabs.map((tab) => {
+            if (tab.path && isSameOrInside(node.path, tab.path)) {
+              tabsChanged = true;
+              return { ...tab, path: newPath + tab.path.slice(node.path.length) };
+            }
+            return tab;
+          });
+          if (tabsChanged) {
+            tabsRef.current = nextTabs;
+            setTabs(nextTabs);
+          }
+          // 同步迁移被重命名文件/文件夹下所有文件的浏览进度与视图模式键。
           const prevConfig = workspaceConfigRef.current;
           if (prevConfig) {
-            let changed = false;
+            let progressChanged = false;
             const nextProgress: Record<string, number> = {};
             for (const [key, value] of Object.entries(prevConfig.readingProgress)) {
               if (isSameOrInside(node.path, key)) {
                 nextProgress[newPath + key.slice(node.path.length)] = value;
-                changed = true;
+                progressChanged = true;
               } else {
                 nextProgress[key] = value;
               }
             }
-            if (changed) {
-              const nextConfig = { ...prevConfig, readingProgress: nextProgress };
+            let modesChanged = false;
+            const nextModes: Record<string, EditorMode> = {};
+            for (const [key, value] of Object.entries(prevConfig.fileViewModes ?? {})) {
+              if (isSameOrInside(node.path, key)) {
+                nextModes[newPath + key.slice(node.path.length)] = value;
+                modesChanged = true;
+              } else {
+                nextModes[key] = value;
+              }
+            }
+            if (progressChanged || modesChanged) {
+              const nextConfig: WorkspaceConfig = {
+                ...prevConfig,
+                readingProgress: nextProgress,
+                fileViewModes: nextModes,
+              };
               workspaceConfigRef.current = nextConfig;
               setWorkspaceConfig(nextConfig);
             }
@@ -1094,43 +1327,77 @@ export function useWorkspaceStore({
           if (!ws) throw new Error("尚未选择工作区");
           await invoke("delete_entry", { workspace: ws, path: node.path });
           const current = currentPathRef.current;
-          if (current && isSameOrInside(node.path, current)) {
-            currentPathRef.current = null;
-            contentRef.current = "";
-            savedContentRef.current = "";
-            currentLineRef.current = 1;
-            suppressProgressRef.current = false;
-            setCurrentPath(null);
-            setContent("");
-            setSavedContent("");
-            setSaveStatus("saved");
-            setActiveHeadingId(null);
-            updateWorkspaceConfig({ lastFile: null });
+          const activeAffected = !!current && isSameOrInside(node.path, current);
+          const activeIndex = tabsRef.current.findIndex(
+            (tab) => tab.id === activeTabIdRef.current,
+          );
+          const prevTabs = tabsRef.current;
+          const nextTabs = prevTabs.filter(
+            (tab) => !(tab.path && isSameOrInside(node.path, tab.path)),
+          );
+          const tabsChanged = nextTabs.length !== prevTabs.length;
+          const nextTab = activeAffected && nextTabs.length > 0
+            ? nextTabs[Math.min(Math.max(activeIndex, 0), nextTabs.length - 1)]
+            : null;
+          if (tabsChanged) {
+            tabsRef.current = nextTabs;
+            setTabs(nextTabs);
           }
-          // 删除被删文件/文件夹下对应的浏览进度记录。
+
+          // 删除被删文件/文件夹下对应的浏览进度与视图模式记录。
           const prevConfig = workspaceConfigRef.current;
           if (prevConfig) {
-            const entries = Object.entries(prevConfig.readingProgress);
-            const remaining = entries.filter(([key]) => !isSameOrInside(node.path, key));
-            if (remaining.length !== entries.length) {
-              const nextConfig = {
+            const progressEntries = Object.entries(prevConfig.readingProgress);
+            const remainingProgress = progressEntries.filter(
+              ([key]) => !isSameOrInside(node.path, key),
+            );
+            const modeEntries = Object.entries(prevConfig.fileViewModes ?? {});
+            const remainingModes = modeEntries.filter(
+              ([key]) => !isSameOrInside(node.path, key),
+            );
+            const progressChanged = remainingProgress.length !== progressEntries.length;
+            const modesChanged = remainingModes.length !== modeEntries.length;
+            if (progressChanged || modesChanged || activeAffected) {
+              const nextConfig: WorkspaceConfig = {
                 ...prevConfig,
-                readingProgress: Object.fromEntries(remaining),
+                readingProgress: progressChanged
+                  ? Object.fromEntries(remainingProgress)
+                  : prevConfig.readingProgress,
+                fileViewModes: modesChanged
+                  ? Object.fromEntries(remainingModes)
+                  : prevConfig.fileViewModes,
+                lastFile: activeAffected ? null : prevConfig.lastFile,
               };
               workspaceConfigRef.current = nextConfig;
               setWorkspaceConfig(nextConfig);
             }
+          }
+
+          if (activeAffected) {
+            resetDocumentState();
+            activeTabIdRef.current = null;
+            setActiveTabId(null);
           }
           const nextExpanded = new Set(
             Array.from(expandedRef.current).filter((item) => !isSameOrInside(node.path, item)),
           );
           setExpandedAndPersist(nextExpanded);
           await refreshTree();
+          if (activeAffected && nextTab) {
+            if (nextTab.path) {
+              await openFile(nextTab.path);
+            } else {
+              activeTabIdRef.current = nextTab.id;
+              setActiveTabId(nextTab.id);
+            }
+          }
         },
       });
     },
-    [refreshTree, setDialogState, setExpandedAndPersist, updateWorkspaceConfig],
+    [openFile, refreshTree, resetDocumentState, setDialogState, setExpandedAndPersist],
   );
+
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
 
   return {
     // 工作区状态
@@ -1155,6 +1422,15 @@ export function useWorkspaceStore({
     loadingFile,
     saveCurrent,
     openFile,
+    // 多标签页与文件绑定视图模式
+    tabs,
+    activeTabId,
+    activeTab,
+    activateTab,
+    addBlankTab,
+    closeTab,
+    editorMode,
+    handleEditorModeChange,
     // 派生数据与编辑器引用
     outline,
     previewHtml,

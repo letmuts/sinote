@@ -33,6 +33,9 @@ fn default_editor_mode() -> String {
 fn default_auto_save() -> bool {
     true
 }
+fn default_show_line_numbers() -> bool {
+    true
+}
 fn default_left_width() -> f64 {
     240.0
 }
@@ -55,6 +58,8 @@ pub struct AppConfig {
     pub editor_mode: String,
     #[serde(default = "default_auto_save")]
     pub auto_save: bool,
+    #[serde(default = "default_show_line_numbers")]
+    pub show_line_numbers: bool,
     #[serde(default = "default_left_width")]
     pub left_width: f64,
     #[serde(default = "default_right_width")]
@@ -92,6 +97,7 @@ impl Default for AppConfig {
             font_size: default_font_size(),
             editor_mode: default_editor_mode(),
             auto_save: default_auto_save(),
+            show_line_numbers: default_show_line_numbers(),
             left_width: default_left_width(),
             right_width: default_right_width(),
         }
@@ -110,10 +116,14 @@ pub struct WorkspaceConfig {
     /// 每个 Markdown 文件的浏览进度：键为文件绝对路径，值为 1 起始的行号。
     #[serde(default)]
     pub reading_progress: BTreeMap<String, usize>,
+    /// 每个 Markdown 文件绑定的视图模式：键为文件绝对路径，值为 edit/live/split/preview。
+    #[serde(default)]
+    pub file_view_modes: BTreeMap<String, String>,
 }
 
 impl WorkspaceConfig {
-    /// 规范化工作区配置：过滤空文件路径，并把阅读进度修正为合法的 1 起始行号。
+    /// 规范化工作区配置：过滤空文件路径，并把阅读进度修正为合法的 1 起始行号，
+    /// 同时丢弃非法的单文件视图模式记录。
     pub fn normalized(mut self) -> Self {
         self.last_file = self.last_file.filter(|path| !path.is_empty());
         self.reading_progress = self
@@ -121,6 +131,10 @@ impl WorkspaceConfig {
             .into_iter()
             .map(|(path, line)| (path, line.max(1)))
             .collect();
+        self.file_view_modes.retain(|path, mode| {
+            !path.is_empty()
+                && matches!(mode.as_str(), "edit" | "live" | "split" | "preview")
+        });
         self
     }
 }
@@ -139,6 +153,8 @@ struct LegacyConfig {
     editor_mode: String,
     #[serde(default = "default_auto_save")]
     auto_save: bool,
+    #[serde(default = "default_show_line_numbers")]
+    show_line_numbers: bool,
     #[serde(default)]
     last_file: Option<String>,
     #[serde(default)]
@@ -215,6 +231,12 @@ pub(crate) fn serialize_app_config_toml(config: &AppConfig) -> String {
     out.push_str("# 是否开启自动保存：true（开启）/ false（关闭）\n");
     out.push_str(&format!("autoSave = {}\n\n", config.auto_save));
 
+    out.push_str("# 是否显示编辑器行号：true（显示）/ false（隐藏）\n");
+    out.push_str(&format!(
+        "showLineNumbers = {}\n\n",
+        config.show_line_numbers
+    ));
+
     out.push_str("# 左侧文件树宽度（单位：像素）\n");
     out.push_str(&format!(
         "leftWidth = {}\n\n",
@@ -259,6 +281,12 @@ pub(crate) fn serialize_workspace_config_toml(config: &WorkspaceConfig) -> Strin
     out.push_str("[readingProgress]\n");
     for (path, line) in &config.reading_progress {
         out.push_str(&format!("{} = {}\n", toml_quote(path), line));
+    }
+
+    out.push_str("\n# 每个 Markdown 文件绑定的视图模式（edit / live / split / preview）\n");
+    out.push_str("[fileViewModes]\n");
+    for (path, mode) in &config.file_view_modes {
+        out.push_str(&format!("{} = {}\n", toml_quote(path), toml_quote(mode)));
     }
 
     out
@@ -363,6 +391,7 @@ pub fn load_app_config(app: tauri::AppHandle) -> AppConfig {
             font_size: legacy.font_size,
             editor_mode: legacy.editor_mode,
             auto_save: legacy.auto_save,
+            show_line_numbers: legacy.show_line_numbers,
             left_width: legacy.left_width,
             right_width: legacy.right_width,
         }
@@ -371,6 +400,7 @@ pub fn load_app_config(app: tauri::AppHandle) -> AppConfig {
             last_file: legacy.last_file.filter(|path| !path.is_empty()),
             expanded_dirs: legacy.expanded_dirs,
             reading_progress: legacy.reading_progress,
+            file_view_modes: BTreeMap::new(),
         }
         .normalized();
         let _ = write_app_config_file(&app, &app_config);
