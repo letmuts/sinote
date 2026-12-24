@@ -1,17 +1,18 @@
 <!-- 关于页内容由本文件决定，可直接编辑；支持 {{version}} 占位符，会自动替换为当前应用版本号。 -->
+<h1 align="center">
+  <img src="./logo/app.png" alt="" width="128" height="128" /><br />
+  Sinote
+</h1>
 
-# Sinote
+<p align="center">
+  <strong>思念，思考，思记。</strong><br />
+  一款轻量、开源的 Markdown 笔记应用
+</p>
 
-Sinote 是一款专注本地 Markdown 写作的桌面笔记应用。
+<p align="center">
+  基于 Rust、Tauri 2、React 与 TypeScript 构建
+</p>
+
 
 - 当前版本：{{version}}
-- 技术栈：Tauri 2 + React + CodeMirror 6
-
-## 主要功能
-
-- 本地工作区文件树与多文件夹管理
-- Markdown 实时预览、分栏预览与纯预览
-- 全文搜索与搜索结果定位
-- 浅色 / 深色主题、字号与行号自定义
-
-> 本页面内容来自项目 `public/about.md`，可直接编辑该文件自定义关于页内容。
+- 项目地址：https://github.com/letmuts/sinote

@@ -312,6 +312,18 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {/* 顶部多标签栏：左侧标签页与新建按钮，右侧预留空位并放置文件视图切换开关 */}
+      <TabBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        onActivateTab={(tabId) => void activateTab(tabId)}
+        onCloseTab={(tabId) => void closeTab(tabId)}
+        onAddTab={() => void addBlankTab()}
+        editorMode={editorMode}
+        onModeChange={handleEditorModeChange}
+        showModeSwitch={!!currentPath}
+      />
+
       {/* 主工作区：左文件树 | 分隔条 | 中间编辑/预览 | 分隔条 | 右大纲 */}
       <main
         className="workspace"
@@ -371,18 +383,8 @@ export default function App() {
           onPointerDown={(event) => startResize("left", event)}
         />
 
-        {/* 中间栏：多标签栏固定在顶部，下方根据当前标签页显示编辑器/预览或空白标签页 */}
+        {/* 中间栏：根据当前标签页显示编辑器/预览、空白标签页或空状态引导 */}
         <section className="panel editor-panel">
-          <TabBar
-            tabs={tabs}
-            activeTabId={activeTabId}
-            onActivateTab={(tabId) => void activateTab(tabId)}
-            onCloseTab={(tabId) => void closeTab(tabId)}
-            onAddTab={() => void addBlankTab()}
-            editorMode={editorMode}
-            onModeChange={handleEditorModeChange}
-            showModeSwitch={!!currentPath}
-          />
           {currentPath ? (
             /* 根据当前文件绑定的编辑模式渲染编辑区、分栏分隔线与预览区 */
             <div className={`editor-body mode-${editorMode}`}>
